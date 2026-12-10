@@ -3,18 +3,25 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os"
 import path from "node:path"
 import {
+  BASE_CHECK_MANIFEST,
   type BlindGateInput,
   buildBlindGatePrompt,
   checkAgentRulesCap,
   checkFindingRules,
   checkNoCiWorkflows,
+  computeCheckCacheKey,
   decideGate,
+  DEFAULT_CHECK_BUDGET_MS,
   parseGateReply,
+  readCheckReceipt,
   recordUiManifest,
   runCheckSuite,
+  verifyCheckManifest,
+  verifyGateQuoteGrounding,
   verifyUiManifest,
+  writeCheckReceipt,
 } from "../src/gate"
-import { resolveRepoRoot } from "../src/state"
+import { execCmd, resolveRepoRoot } from "../src/state"
 
 const temps: string[] = []
 const makeTmp = (prefix: string) => {
@@ -259,5 +266,277 @@ describe("repo rules, CI ban, finding rules, UI manifest, and check suite", () =
     expect(ts?.status).toBe("FAIL")
     expect(ts?.detail).toContain("Expected: 2")
     expect(ts?.detail).toContain("Received: 1")
+  })
+})
+
+describe("verifyGateQuoteGrounding and malformed/timeout fail-closed invariant", () => {
+  const prompt = buildBlindGatePrompt({
+    repo: "o/r",
+    ticket: 99,
+    pr: 101,
+    head: HEAD,
+    acceptanceCriteria: "Endpoint /health must return 200 OK.",
+    diff: "diff --git a/server.ts b/server.ts\n+export const status = 200\n+export const route = '/health'",
+    checkCommand: "bun test",
+    checkExitCode: 0,
+    checkOutput: "3 pass, 0 fail",
+  })
+
+  test("passes when cited quotes exist verbatim in prompt and fails on ungrounded quotes", () => {
+    const groundedReply = [
+      "```json",
+      JSON.stringify({
+        verdict: "FAIL",
+        findings: [
+          {
+            severity: "major",
+            path: "server.ts",
+            line: 2,
+            quote: "+export const status = 200",
+            text: 'Expected "Endpoint /health must return 200 OK." to verify headers near `export const route`',
+          },
+        ],
+      }),
+      "```",
+      `CHECK: PASS ${HEAD}`,
+      "VERDICT: FAIL",
+    ].join("\n")
+    const gOk = verifyGateQuoteGrounding(groundedReply, prompt)
+    expect(gOk.ok).toBe(true)
+    expect(gOk.checkedQuotes).toBe(3)
+    expect(gOk.ungroundedQuotes).toEqual([])
+
+    const hallucinatedReply = [
+      "```json",
+      JSON.stringify({
+        verdict: "FAIL",
+        findings: [
+          {
+            severity: "critical",
+            path: "server.ts",
+            line: 9,
+            quote: "deleteAllUsers()",
+            text: 'Hallucinated call `totallyFakeHelper()` and "fabricated error line"',
+          },
+        ],
+      }),
+      "```",
+      `CHECK: PASS ${HEAD}`,
+      "VERDICT: FAIL",
+    ].join("\n")
+    const gBad = verifyGateQuoteGrounding(hallucinatedReply, prompt)
+    expect(gBad.ok).toBe(false)
+    expect(gBad.reason).toBe("ungrounded_quote")
+    expect(gBad.ungroundedQuotes).toEqual(["deleteAllUsers()", "totallyFakeHelper()", "fabricated error line"])
+
+    const dec = decideGate(
+      [{ reply: hallucinatedReply, reviewerModel: "gpt-6.2-sol", thread: "g-halluc" }],
+      { head: HEAD, builderVendor: "anthropic", builderThread: "b-1", prompt },
+    )
+    expect(dec).toEqual({ verdict: "none", rejected: ["ungrounded_quote"] })
+  })
+
+  test("timeout, empty, and malformed/truncated replies always yield null / none (never false PASS)", () => {
+    const malformedSamples = [
+      "",
+      "   \n\t  ",
+      "codex timed out after 300000ms",
+      "```json\n{\"verdict\":\"PASS\",\"findings\":[{\"severity\":\"critical\"",
+      `\`\`\`json\n{not valid json}\n\`\`\`\nCHECK: PASS ${HEAD}\nVERDICT: PASS`,
+      `VERDICT: PASS`,
+    ]
+    for (const sample of malformedSamples) {
+      expect(parseGateReply(sample, HEAD)).toBeNull()
+      expect(verifyGateQuoteGrounding(sample, prompt).ok).toBe(false)
+      const dec = decideGate(
+        [{ reply: sample, reviewerModel: "gpt-6.2-sol", thread: "g-bad" }],
+        { head: HEAD, builderVendor: "anthropic", builderThread: "b-1", prompt },
+      )
+      expect(dec.verdict).toBe("none")
+    }
+  })
+})
+
+describe("runCheckSuite per-check timing, 15s budget, and step manifest ratchet", () => {
+  const mkMiniRepo = () => {
+    const repo = makeTmp("chk-ratchet-")
+    const core = path.join(repo, "coordinator", "core-ts")
+    mkdirSync(path.join(repo, "coordinator", "config"), { recursive: true })
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    mkdirSync(path.join(core, "src"), { recursive: true })
+    writeFileSync(path.join(repo, "coordinator", "config", "AGENT-RULES.md"), "1. Clean rule. [expires: 2027-01-09]\n")
+    writeFileSync(path.join(repo, "scripts", "finding_rules.json"), "[]\n")
+    writeFileSync(path.join(core, "package.json"), JSON.stringify({ name: "mini", version: "0.0.1", scripts: { tsc: "true", test: "bun test" } }))
+    writeFileSync(path.join(core, "src", "ok.test.ts"), 'import { expect, test } from "bun:test"; test("ok", () => expect(1).toBe(1));\n')
+    return { repo, core }
+  }
+
+  test("records per-check elapsed_ms and fails closed with budget_exceeded when budget is exceeded", async () => {
+    const { repo, core } = mkMiniRepo()
+    expect(DEFAULT_CHECK_BUDGET_MS).toBe(15_000)
+
+    const okSuite = await runCheckSuite({
+      repoRoot: repo,
+      coreTsDir: core,
+      dryRun: true,
+      enforceBudget: true,
+      checkOverrides: {
+        typecheck: async () => ({ ok: true, detail: "ok" }),
+        tests: async () => ({ ok: true, detail: "ok" }),
+      },
+    })
+    expect(okSuite.ok).toBe(true)
+    expect(okSuite.budget_ms).toBe(15_000)
+    expect(okSuite.checks.every((c) => typeof c.elapsed_ms === "number" && c.elapsed_ms >= 0)).toBe(true)
+
+    const slowSuite = await runCheckSuite({
+      repoRoot: repo,
+      coreTsDir: core,
+      dryRun: true,
+      enforceBudget: true,
+      budgetMs: 25,
+      checkOverrides: {
+        typecheck: async () => { await new Promise((r) => setTimeout(r, 45)); return { ok: true, detail: "slow pass" } },
+        tests: async () => ({ ok: true, detail: "fast pass" }),
+      },
+    })
+    expect(slowSuite.ok).toBe(false)
+    const budgetFail = slowSuite.checks.find((c) => c.name === "budget_exceeded")
+    expect(budgetFail).toBeDefined()
+    expect(budgetFail?.status).toBe("FAIL")
+    expect(budgetFail?.ok).toBe(false)
+    expect(budgetFail?.detail).toContain("exceeded budget 25ms")
+  })
+
+  test("step manifest ratchet fails closed when any required check step is missing or skipped", async () => {
+    const partial = verifyCheckManifest(
+      BASE_CHECK_MANIFEST.slice(0, 4).map((name) => ({ name, status: "PASS" })),
+      BASE_CHECK_MANIFEST,
+    )
+    expect(partial.ok).toBe(false)
+    expect(partial.missing).toEqual(["tests"])
+
+    const { repo, core } = mkMiniRepo()
+    const missingSuite = await runCheckSuite({
+      repoRoot: repo,
+      coreTsDir: core,
+      dryRun: true,
+      expectedManifest: [...BASE_CHECK_MANIFEST, "required_security_step"],
+      checkOverrides: {
+        typecheck: async () => ({ ok: true, detail: "ok" }),
+        tests: async () => ({ ok: true, detail: "ok" }),
+      },
+    })
+    expect(missingSuite.ok).toBe(false)
+    expect(missingSuite.missing_checks).toEqual(["required_security_step"])
+    const ratchet = missingSuite.checks.find((c) => c.name === "manifest_ratchet")
+    expect(ratchet?.status).toBe("FAIL")
+    expect(ratchet?.detail).toContain("required_security_step")
+
+    const skippedSuite = await runCheckSuite({
+      repoRoot: repo,
+      coreTsDir: core,
+      dryRun: true,
+      checkOverrides: {
+        typecheck: async () => ({ ok: true, status: "SKIP", detail: "skipped" }),
+        tests: async () => ({ ok: true, detail: "ok" }),
+      },
+    })
+    expect(skippedSuite.ok).toBe(false)
+    expect(skippedSuite.missing_checks).toEqual(["typecheck"])
+  })
+})
+
+describe("computeCheckCacheKey invalidation fuzz/property tests and receipt store", () => {
+  const initGitRepo = async (dir: string) => {
+    await execCmd(["git", "init", "-b", "main"], { cwd: dir })
+    await execCmd(["git", "config", "user.email", "test@example.com"], { cwd: dir })
+    await execCmd(["git", "config", "user.name", "Test"], { cwd: dir })
+  }
+
+  test("mutating tree SHA, lockfile, node/bun version, arch, or check.sh always invalidates cache key", async () => {
+    const repo = makeTmp("cache-key-fuzz-")
+    await initGitRepo(repo)
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    mkdirSync(path.join(repo, "bot1"), { recursive: true })
+    writeFileSync(path.join(repo, "index.ts"), "export const v = 1\n")
+    writeFileSync(path.join(repo, "package-lock.json"), '{"lockfileVersion":3,"v":1}\n')
+    writeFileSync(path.join(repo, "bot1", "package-lock.json"), '{"lockfileVersion":3,"bot":1}\n')
+    writeFileSync(path.join(repo, "scripts", "check.sh"), "#!/usr/bin/env bash\necho ok\n")
+    await execCmd(["git", "add", "."], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "init"], { cwd: repo })
+
+    const baseKey = await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" })
+    expect(baseKey).toMatch(/^[0-9a-f]{64}$/)
+    // Determinism: same inputs yield identical key
+    expect(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" })).toBe(baseKey)
+
+    // Fuzz 20 distinct mutations across every cache-key dimension: all MUST produce unique keys != baseKey
+    const seenKeys = new Set<string>([baseKey!])
+    const expectNewKey = (k: string | null, label: string) => {
+      expect(k, label).toMatch(/^[0-9a-f]{64}$/)
+      expect(seenKeys.has(k!), `${label} collided with previous key`).toBe(false)
+      seenKeys.add(k!)
+    }
+
+    // 1. Node version mutations
+    for (const nv of ["20.18.0", "22.11.0", "24.0.0"]) {
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: nv, bunVersion: "1.4.2", arch: "arm64" }), `node=${nv}`)
+    }
+    // 2. Bun version mutations
+    for (const bv of ["1.3.0", "1.4.3", "1.5.0"]) {
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: bv, arch: "arm64" }), `bun=${bv}`)
+    }
+    // 3. Arch mutations
+    for (const arch of ["x64", "ia32"]) {
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch }), `arch=${arch}`)
+    }
+    // 4. Tree SHA mutations (via override and real git commits)
+    for (let i = 0; i < 4; i += 1) {
+      writeFileSync(path.join(repo, "index.ts"), `export const v = ${i + 2}\n`)
+      await execCmd(["git", "add", "index.ts"], { cwd: repo })
+      await execCmd(["git", "commit", "-m", `tree-${i}`], { cwd: repo })
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), `tree-${i}`)
+    }
+    // 5. Lockfile mutations (root + bot1 + bun.lock)
+    for (let i = 0; i < 3; i += 1) {
+      writeFileSync(path.join(repo, "package-lock.json"), `{"lockfileVersion":3,"v":${i + 10}}\n`)
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), `root-lock-${i}`)
+    }
+    writeFileSync(path.join(repo, "bot1", "package-lock.json"), '{"lockfileVersion":3,"bot":99}\n')
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "bot1-lock")
+    writeFileSync(path.join(repo, "bun.lock"), "bun-lock-v1\n")
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "bun-lock")
+
+    // 6. scripts/check.sh mutations + removal
+    for (let i = 0; i < 3; i += 1) {
+      writeFileSync(path.join(repo, "scripts", "check.sh"), `#!/usr/bin/env bash\necho v${i}\n`)
+      expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), `check-sh-${i}`)
+    }
+    rmSync(path.join(repo, "scripts", "check.sh"))
+    expectNewKey(await computeCheckCacheKey(repo, repo, { nodeVersion: "22.10.0", bunVersion: "1.4.2", arch: "arm64" }), "check-sh-removed")
+
+    // Non-git directory fails closed (returns null)
+    const nonGit = makeTmp("non-git-")
+    expect(await computeCheckCacheKey(nonGit, nonGit)).toBeNull()
+  })
+
+  test("receipt store writes atomically, reads valid receipts, and rejects corrupted/mismatched receipts", async () => {
+    const receiptsDir = makeTmp("receipts-")
+    const key = "a".repeat(64)
+    expect(await readCheckReceipt(key, receiptsDir)).toBeNull()
+    expect(await readCheckReceipt("../escape", receiptsDir)).toBeNull()
+
+    await writeCheckReceipt({ v: 1, key, command: "bash scripts/check.sh", exitCode: 0, output: "all green", elapsedMs: 120, recordedAt: 1_700_000_000_000 }, receiptsDir)
+    const got = await readCheckReceipt(key, receiptsDir)
+    expect(got).toMatchObject({ v: 1, key, command: "bash scripts/check.sh", exitCode: 0, output: "all green", elapsedMs: 120 })
+
+    // Corrupt receipt fails closed (returns null -> forces re-run)
+    writeFileSync(path.join(receiptsDir, `${key}.json`), "{corrupt")
+    expect(await readCheckReceipt(key, receiptsDir)).toBeNull()
+
+    // Mismatched key inside receipt fails closed
+    writeFileSync(path.join(receiptsDir, `${key}.json`), JSON.stringify({ v: 1, key: "b".repeat(64), command: "x", exitCode: 0, output: "" }))
+    expect(await readCheckReceipt(key, receiptsDir)).toBeNull()
   })
 })

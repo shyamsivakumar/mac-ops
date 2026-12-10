@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
-  acquireLease, appendEvents, type CoordEvent, expireLeases, foldState,
+  acquireLease, appendEvents, type CoordEvent, execCmd, expireLeases, foldState,
   JOURNAL_SCHEMA_VERSION, parseJournalLines, readJournal, releaseLease,
   renewLease, resolveRepoRoot, sha256Hex,
 } from "../src/state"
 import {
   ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun,
-  defaultLaunchBuilder, discoverRepoSkills, installCoordinator, loadTicketRepos,
-  renderLaunchdPlist, runTick, V2_TICK_LABEL,
+  defaultLaunchBuilder, discoverRepoSkills, ensureCachedNodeModules, installCoordinator, loadTicketRepos,
+  prewarmHostCheck, renderLaunchdPlist, runCachedHostCheck, runTick, V2_TICK_LABEL, withWarmCheckWorktree,
 } from "../src/loop"
 
 const temps: string[] = []
@@ -19,8 +19,22 @@ const makeTmp = (prefix: string) => {
   temps.push(dir)
   return dir
 }
+const makeWritable = (p: string) => {
+  try {
+    const st = lstatSync(p)
+    if (st.isSymbolicLink()) return
+    if (st.isDirectory()) {
+      chmodSync(p, 0o755)
+      for (const ent of readdirSync(p)) makeWritable(path.join(p, ent))
+    }
+  } catch {}
+}
 afterEach(() => {
-  while (temps.length > 0) rmSync(temps.pop()!, { recursive: true, force: true })
+  while (temps.length > 0) {
+    const d = temps.pop()!
+    makeWritable(d)
+    rmSync(d, { recursive: true, force: true })
+  }
 })
 
 const HEAD_A = "a".repeat(40)
@@ -459,5 +473,315 @@ describe("live multi-repo discovery, v1 rows, and async 2-tick flow", () => {
     const gateJob = JSON.parse(readFileSync(path.join(sAsync, "acp-inbox", inbox[0]!), "utf8")) as Record<string, unknown>
     expect(gateJob.uiVisual).toBe(true)
     expect(String(gateJob.brief)).toContain(`UI_VISUAL: PASS|FAIL ${HEAD_B}`)
+  })
+})
+
+describe("WatchPaths, warm check worktrees, cached node_modules, receipt cache, and parallel runTick", () => {
+  const initGit = async (dir: string) => {
+    await execCmd(["git", "init", "-b", "main"], { cwd: dir })
+    await execCmd(["git", "config", "user.email", "test@example.com"], { cwd: dir })
+    await execCmd(["git", "config", "user.name", "Test"], { cwd: dir })
+  }
+
+  test("renderLaunchdPlist includes XML-escaped WatchPaths for V2_TICK_LABEL only and preserves StartInterval", () => {
+    const weirdHome = path.join(os.tmpdir(), "home&co<test>")
+    const tickPlist = renderLaunchdPlist(V2_TICK_LABEL, weirdHome, 60)
+    const expectedJournal = path.join(path.resolve(weirdHome), ".local", "state", "coordinator", "journal")
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    expect(tickPlist).toContain("<key>StartInterval</key>\n  <integer>60</integer>")
+    expect(tickPlist).toContain("<key>WatchPaths</key>")
+    expect(tickPlist).toContain(`<string>${expectedJournal}</string>`)
+
+    const acpPlist = renderLaunchdPlist(ACP_SUPERVISOR_LABEL, weirdHome)
+    expect(acpPlist).not.toContain("<key>WatchPaths</key>")
+    expect(acpPlist).toContain("<key>KeepAlive</key>")
+  })
+
+  test("withWarmCheckWorktree reuses persistent worktree preserving node_modules and falls back fail-closed if dirty or corrupt", async () => {
+    const repo = makeTmp("warm-wt-repo-")
+    const wtRoot = makeTmp("warm-wt-root-")
+    await initGit(repo)
+    writeFileSync(path.join(repo, ".gitignore"), "node_modules/\nbot1/node_modules/\n")
+    writeFileSync(path.join(repo, "a.txt"), "v1\n")
+    await execCmd(["git", "add", "."], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "c1"], { cwd: repo })
+    const c1 = (await execCmd(["git", "rev-parse", "HEAD"], { cwd: repo })).stdout.trim()
+
+    writeFileSync(path.join(repo, "a.txt"), "v2\n")
+    await execCmd(["git", "add", "a.txt"], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "c2"], { cwd: repo })
+    const c2 = (await execCmd(["git", "rev-parse", "HEAD"], { cwd: repo })).stdout.trim()
+
+    // First run creates persistent warm worktree; seed node_modules + untracked junk
+    let warmPath = ""
+    const r1 = await withWarmCheckWorktree({ repo: "o/r", checkout: repo, head: c1, checkWorktreesDir: wtRoot }, async (wt, info) => {
+      warmPath = wt
+      expect(info.fallback).toBe(false)
+      expect(readFileSync(path.join(wt, "a.txt"), "utf8")).toBe("v1\n")
+      mkdirSync(path.join(wt, "node_modules", "pkg"), { recursive: true })
+      mkdirSync(path.join(wt, "bot1", "node_modules", "bpkg"), { recursive: true })
+      writeFileSync(path.join(wt, "node_modules", "pkg", "ok.txt"), "keep1")
+      writeFileSync(path.join(wt, "bot1", "node_modules", "bpkg", "ok.txt"), "keep2")
+      writeFileSync(path.join(wt, "junk.tmp"), "remove-me")
+      return "ok1"
+    })
+    expect(r1.ok).toBe(true)
+    if (r1.ok) expect(r1.fallback).toBe(false)
+
+    // Second run to c2 reuses same warm worktree, cleans junk.tmp, preserves node_modules and bot1/node_modules
+    const r2 = await withWarmCheckWorktree({ repo: "o/r", checkout: repo, head: c2, checkWorktreesDir: wtRoot }, async (wt, info) => {
+      expect(info.fallback).toBe(false)
+      expect(wt).toBe(warmPath)
+      expect(readFileSync(path.join(wt, "a.txt"), "utf8")).toBe("v2\n")
+      expect(existsSync(path.join(wt, "junk.tmp"))).toBe(false)
+      expect(readFileSync(path.join(wt, "node_modules", "pkg", "ok.txt"), "utf8")).toBe("keep1")
+      expect(readFileSync(path.join(wt, "bot1", "node_modules", "bpkg", "ok.txt"), "utf8")).toBe("keep2")
+      return "ok2"
+    })
+    expect(r2.ok).toBe(true)
+    if (r2.ok) expect(r2.fallback).toBe(false)
+
+    // Dirty warm worktree (git status --porcelain non-empty) MUST fail closed to a fresh detached worktree
+    let dirtyFallbackWt = ""
+    const rDirty = await withWarmCheckWorktree(
+      {
+        repo: "o/r",
+        checkout: repo,
+        head: c2,
+        checkWorktreesDir: wtRoot,
+        exec: async (argv, o) => {
+          if (argv.includes(warmPath) && argv.includes("status") && argv.includes("--porcelain")) {
+            return { code: 0, stdout: " M a.txt\n", stderr: "" }
+          }
+          return execCmd(argv, o)
+        },
+      },
+      async (wt, info) => {
+        dirtyFallbackWt = wt
+        expect(info.fallback).toBe(true)
+        expect(info.reason).toBe("warm_dirty_worktree")
+        expect(wt).not.toBe(warmPath)
+        expect(readFileSync(path.join(wt, "a.txt"), "utf8")).toBe("v2\n")
+        return "ok-dirty-fallback"
+      },
+    )
+    expect(rDirty.ok).toBe(true)
+    if (rDirty.ok) expect(rDirty.fallback).toBe(true)
+    expect(existsSync(dirtyFallbackWt)).toBe(false)
+
+    // Corrupt warm worktree (.git damaged) MUST fail closed to a fresh detached worktree
+    writeFileSync(path.join(warmPath, ".git"), "corrupted-gitdir-pointer\n")
+    let corruptFallbackWt = ""
+    const rCorrupt = await withWarmCheckWorktree({ repo: "o/r", checkout: repo, head: c1, checkWorktreesDir: wtRoot }, async (wt, info) => {
+      corruptFallbackWt = wt
+      expect(info.fallback).toBe(true)
+      expect(info.reason).toBe("warm_corrupt_worktree")
+      expect(wt).not.toBe(warmPath)
+      expect(readFileSync(path.join(wt, "a.txt"), "utf8")).toBe("v1\n")
+      return "ok-corrupt-fallback"
+    })
+    expect(rCorrupt.ok).toBe(true)
+    if (rCorrupt.ok) expect(rCorrupt.fallback).toBe(true)
+    expect(existsSync(corruptFallbackWt)).toBe(false)
+  })
+
+  test("ensureCachedNodeModules uses strict npm ci, preserves read-only cache, hits on match, and falls back on stage failure", async () => {
+    const cacheRoot = makeTmp("nm-cache-")
+    const pkg1 = makeTmp("nm-pkg1-")
+    const pkg2 = makeTmp("nm-pkg2-")
+    const lock1 = '{"name":"demo","lockfileVersion":3,"packages":{"":{}}}\n'
+    writeFileSync(path.join(pkg1, "package.json"), '{"name":"demo","version":"1.0.0"}\n')
+    writeFileSync(path.join(pkg1, "package-lock.json"), lock1)
+    writeFileSync(path.join(pkg2, "package.json"), '{"name":"demo","version":"1.0.0"}\n')
+    writeFileSync(path.join(pkg2, "package-lock.json"), lock1)
+
+    const ciCalls: Array<{ argv: string[]; cwd?: string }> = []
+    const mockNpmCi = async (argv: ReadonlyArray<string>, o?: { cwd?: string }) => {
+      ciCalls.push({ argv: [...argv], cwd: o?.cwd })
+      expect(argv).toEqual(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"])
+      if (o?.cwd) {
+        mkdirSync(path.join(o.cwd, "node_modules", "demo-dep"), { recursive: true })
+        writeFileSync(path.join(o.cwd, "node_modules", "demo-dep", "index.js"), "module.exports = 42\n")
+      }
+      return { code: 0, stdout: "added 1 package", stderr: "" }
+    }
+
+    // Cold miss builds cache and symlinks read-only
+    const res1 = await ensureCachedNodeModules({ packageDir: pkg1, cacheRoot, nodeVersion: "22.10.0", arch: "arm64", exec: mockNpmCi })
+    expect(res1.ok).toBe(true)
+    expect(res1.hit).toBe(false)
+    expect(res1.key).toMatch(/^[0-9a-f]{64}$/)
+    expect(ciCalls).toHaveLength(1)
+    const nm1 = path.join(pkg1, "node_modules")
+    expect(lstatSync(nm1).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(nm1)).toBe(res1.cachePath!)
+    expect(readFileSync(path.join(nm1, "demo-dep", "index.js"), "utf8")).toContain("42")
+    // Read-only invariant: creating a new top-level file inside cached node_modules fails
+    expect(() => writeFileSync(path.join(nm1, "should-fail.txt"), "nope")).toThrow()
+
+    // Warm hit on second packageDir with identical lockfile/node/arch: 0 npm ci calls
+    const res2 = await ensureCachedNodeModules({ packageDir: pkg2, cacheRoot, nodeVersion: "22.10.0", arch: "arm64", exec: mockNpmCi })
+    expect(res2.ok).toBe(true)
+    expect(res2.hit).toBe(true)
+    expect(res2.key).toBe(res1.key)
+    expect(ciCalls).toHaveLength(1)
+
+    // Different nodeVersion misses cache with a new key
+    const res3 = await ensureCachedNodeModules({ packageDir: pkg2, cacheRoot, nodeVersion: "24.0.0", arch: "arm64", exec: mockNpmCi })
+    expect(res3.ok).toBe(true)
+    expect(res3.hit).toBe(false)
+    expect(res3.key).not.toBe(res1.key)
+    expect(ciCalls).toHaveLength(2)
+
+    // Staging failure falls back to direct npm ci in packageDir
+    const pkg3 = makeTmp("nm-pkg3-")
+    writeFileSync(path.join(pkg3, "package.json"), '{"name":"fb","version":"1.0.0"}\n')
+    writeFileSync(path.join(pkg3, "package-lock.json"), '{"name":"fb","lockfileVersion":3}\n')
+    const fbCalls: string[] = []
+    const resFb = await ensureCachedNodeModules({
+      packageDir: pkg3,
+      cacheRoot,
+      nodeVersion: "22.10.0",
+      arch: "arm64",
+      exec: async (argv, o) => {
+        fbCalls.push(o?.cwd ?? "")
+        if (o?.cwd !== path.resolve(pkg3)) return { code: 1, stdout: "", stderr: "stage needs repo" }
+        mkdirSync(path.join(o.cwd, "node_modules"), { recursive: true })
+        return { code: 0, stdout: "fallback ok", stderr: "" }
+      },
+    })
+    expect(resFb.ok).toBe(true)
+    expect(resFb.fallback).toBe(true)
+    expect(fbCalls).toHaveLength(2)
+    expect(fbCalls[1]).toBe(path.resolve(pkg3))
+  })
+
+  test("prewarmHostCheck warms receipt store so subsequent runTick returns cached receipt without re-running check.sh", async () => {
+    const repo = makeTmp("prewarm-repo-"), stateDir = makeTmp("prewarm-state-"), jDir = makeTmp("prewarm-j-")
+    const counterFile = path.join(makeTmp("prewarm-cnt-"), "count.txt")
+    writeFileSync(counterFile, "0")
+    await initGit(repo)
+    mkdirSync(path.join(repo, "scripts"), { recursive: true })
+    writeFileSync(
+      path.join(repo, "scripts", "check.sh"),
+      `#!/usr/bin/env bash\nset -e\nc=$(cat "${counterFile}")\necho $((c + 1)) > "${counterFile}"\necho "CHECK_OK_RUN_$((c + 1))"\n`,
+      { mode: 0o755 },
+    )
+    writeFileSync(path.join(repo, "app.ts"), "export const x = 1\n")
+    await execCmd(["git", "add", "."], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "base"], { cwd: repo })
+    const baseSha = (await execCmd(["git", "rev-parse", "HEAD"], { cwd: repo })).stdout.trim()
+
+    writeFileSync(path.join(repo, "app.ts"), "export const x = 2\n")
+    await execCmd(["git", "add", "app.ts"], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "feat"], { cwd: repo })
+    const headSha = (await execCmd(["git", "rev-parse", "HEAD"], { cwd: repo })).stdout.trim()
+
+    const pre = await prewarmHostCheck({ repo: "o/r", head: headSha, checkout: repo, repoRoot: repo, stateDir })
+    expect(pre.ok).toBe(true)
+    expect(pre.cacheHit).toBe(false)
+    expect(pre.cacheKey).toMatch(/^[0-9a-f]{64}$/)
+    expect(readFileSync(counterFile, "utf8").trim()).toBe("1")
+
+    // Second prewarm hits receipt in ~0ms without invoking check.sh again
+    const pre2 = await prewarmHostCheck({ repo: "o/r", head: headSha, checkout: repo, repoRoot: repo, stateDir })
+    expect(pre2.ok).toBe(true)
+    expect(pre2.cacheHit).toBe(true)
+    expect(pre2.check.output).toContain("CHECK_OK_RUN_1")
+    expect(readFileSync(counterFile, "utf8").trim()).toBe("1")
+
+    // Now runTick on run_ended for headSha: MUST hit stored receipt (counter remains 1) and dispatch strong cross-vendor gate
+    await appendEvents(jDir, [
+      { v: 2, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/r", ticket: 88, pr: 88, runner: "claude", model: "claude-opus", thread: "t-b", attempt: "build:o/r#88:1", kind: "build" },
+      { v: 2, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/r", ticket: 88, pr: 88, head: headSha, runner: "claude", model: "claude-opus", thread: "t-b", attempt: "build:o/r#88:1", kind: "build", data: { outcome: "finished", branch: "coord/t-88", base: baseSha, checkout: repo, runner: "claude", model: "claude-opus" } },
+    ])
+    const tickRes = await runTick({
+      journalDir: jDir, stateDir, repoRoot: resolveRepoRoot(), nowMs: 1_700_000_100_000, maxLoad: 10_000, issues: [],
+      gh: async () => ({ code: 0, stdout: "[]", stderr: "" }),
+    })
+    expect(readFileSync(counterFile, "utf8").trim()).toBe("1")
+    const gateStart = tickRes.emitted.find((e) => e.event === "run_started" && e.kind === "gate")
+    expect(gateStart?.runner).toBe("codex")
+    expect(gateStart?.model).toBeTruthy()
+
+    // New commit (different tree SHA) MUST miss receipt and execute check.sh (counter becomes 2)
+    writeFileSync(path.join(repo, "app.ts"), "export const x = 3\n")
+    await execCmd(["git", "add", "app.ts"], { cwd: repo })
+    await execCmd(["git", "commit", "-m", "feat2"], { cwd: repo })
+    const headSha2 = (await execCmd(["git", "rev-parse", "HEAD"], { cwd: repo })).stdout.trim()
+    const pre3 = await prewarmHostCheck({ repo: "o/r", head: headSha2, checkout: repo, repoRoot: repo, stateDir })
+    expect(pre3.ok).toBe(true)
+    expect(pre3.cacheHit).toBe(false)
+    expect(readFileSync(counterFile, "utf8").trim()).toBe("2")
+
+    // Direct runCachedHostCheck also caches FAIL receipts deterministically
+    const failReceipts = makeTmp("fail-rec-")
+    let failRuns = 0
+    const rFail1 = await runCachedHostCheck(repo, repo, {
+      receiptsDir: failReceipts,
+      skipNodeModulesCache: true,
+      runCheck: async () => { failRuns += 1; return { command: "bash scripts/check.sh", exitCode: 1, output: "failed test" } },
+    })
+    const rFail2 = await runCachedHostCheck(repo, repo, {
+      receiptsDir: failReceipts,
+      skipNodeModulesCache: true,
+      runCheck: async () => { failRuns += 1; return { command: "bash scripts/check.sh", exitCode: 0, output: "should not run" } },
+    })
+    expect(rFail1.exitCode).toBe(1)
+    expect(rFail1.cached).toBe(false)
+    expect(rFail2.exitCode).toBe(1)
+    expect(rFail2.cached).toBe(true)
+    expect(failRuns).toBe(1)
+  })
+
+  test("runTick parallelizes gh issue list across repos and overlaps ensureOpenPr with extractLiveDiffAndCheck", async () => {
+    const repoRoot = makeTmp("par-r-"), jDir = makeTmp("par-j-"), sDir = makeTmp("par-s-")
+    mkdirSync(path.join(repoRoot, "coordinator", "config"), { recursive: true })
+    writeFileSync(path.join(repoRoot, "coordinator", "config", "tickets.json"), JSON.stringify({
+      maxLiveThreads: 2,
+      repos: { "o/r1": {}, "o/r2": {}, "o/r3": {} },
+    }))
+    await appendEvents(jDir, [
+      { v: 2, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/r1", ticket: 9, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r1#9:1", kind: "build" },
+      { v: 2, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/r1", ticket: 9, head: HEAD_A, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r1#9:1", kind: "build", data: { outcome: "finished", branch: "coord/t-9", base: "main", checkout: "/tmp/co", runner: "claude", model: "opus" } },
+    ])
+
+    let activeIssueList = 0, maxIssueListConcurrency = 0
+    let inCheck = false, prOverlappedCheck = false
+
+    await runTick({
+      dryRun: true,
+      journalDir: jDir,
+      stateDir: sDir,
+      repoRoot,
+      nowMs: 1_700_000_100_000,
+      maxLoad: 10_000,
+      gh: async (args) => {
+        if (args[0] === "issue" && args[1] === "list") {
+          activeIssueList += 1
+          maxIssueListConcurrency = Math.max(maxIssueListConcurrency, activeIssueList)
+          await new Promise((r) => setTimeout(r, 25))
+          activeIssueList -= 1
+          return { code: 0, stdout: "[]", stderr: "" }
+        }
+        if (args[0] === "pr" && args[1] === "list") {
+          if (inCheck) prOverlappedCheck = true
+          await new Promise((r) => setTimeout(r, 20))
+          if (inCheck) prOverlappedCheck = true
+          return { code: 0, stdout: '[{"number":99}]', stderr: "" }
+        }
+        return { code: 0, stdout: "", stderr: "" }
+      },
+      extractDiff: async () => ({ diff: "+const a = 1\n" }),
+      runHostCheck: async () => {
+        inCheck = true
+        await new Promise((r) => setTimeout(r, 40))
+        inCheck = false
+        return { command: "bun test", exitCode: 0, output: "ok" }
+      },
+    })
+
+    expect(maxIssueListConcurrency).toBe(3)
+    expect(prOverlappedCheck).toBe(true)
   })
 })
