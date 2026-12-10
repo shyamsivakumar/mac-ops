@@ -159,7 +159,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 40
 }
 
 describe("acp.ts registry, config resolution, isolation & launch command", () => {
-  test("loads coordinator/config/acp_runners.json with only claude enabled and expands ~ paths", () => {
+  test("loads coordinator/config/acp_runners.json with claude and codex enabled and expands ~ paths", () => {
     const cfgPath = resolveAcpConfigPath()
     expect(cfgPath.endsWith(path.join("coordinator", "config", "acp_runners.json"))).toBe(true)
     expect(existsSync(cfgPath)).toBe(true)
@@ -168,9 +168,12 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     expect(Object.keys(reg)).toEqual(expect.arrayContaining(["antigravity", "claude", "cursor", "codex"]))
     expect(reg.claude?.mode).toBe("bypassPermissions")
     expect(reg.claude?.enabled).toBe(true)
+    expect(reg.codex?.mode).toBe("agent-full-access")
+    expect(reg.codex?.enabled).toBe(true)
+    expect(reg.codex?.note).toBeUndefined()
+    expect(reg.codex?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
     expect(reg.antigravity?.enabled).toBe(false)
     expect(reg.cursor?.enabled).toBe(false)
-    expect(reg.codex?.enabled).toBe(false)
 
     const launch = buildAcpLaunchCommand(reg.antigravity!, makeJob())
     expect(launch.argv[0]).toBe(path.join(os.homedir(), ".local/opt/agy-acp/current/agy_acp_server.par"))
@@ -273,12 +276,15 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     expect(runnerWithDisabled.getSessionMeta(sid)?.runner).toBe("claude")
     await waitFor(() => (runnerWithDisabled.drainEnded().length > 0 ? true : null))
 
-    // When claude is also disabled, picks first remaining enabled runner
+    // When claude (and other default runners) are disabled, picks first remaining enabled runner
     const fallbackRunner = new ACPRunner({
       name: "acp",
       logDir: path.join(dir, "logs2"),
       baseEnv: { PATH: process.env.PATH, FAKE_ACP_SID: "acp-fb-2" },
       registry: {
+        antigravity: { command: ["python3", script], enabled: false },
+        cursor: { command: ["python3", script], enabled: false },
+        codex: { command: ["python3", script], enabled: false },
         claude: { command: ["python3", script], enabled: false },
         custom_enabled: { command: ["python3", script], enabled: true }
       }
@@ -287,6 +293,79 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     const sid2 = await fallbackRunner.start(makeJob({ runner: "acp", modelSelection: null }))
     expect(fallbackRunner.getSessionMeta(sid2)?.runner).toBe("custom_enabled")
     await waitFor(() => (fallbackRunner.drainEnded().length > 0 ? true : null))
+  })
+
+  test("ACPRunner routes cross-vendor modelSelection.instanceId aliases to codex or claude and still rejects disabled cursor", async () => {
+    const dir = makeTempDir()
+    const script = writeFakeAgentScript(dir)
+
+    const runner = new ACPRunner({
+      name: "acp",
+      logDir: path.join(dir, "logs"),
+      baseEnv: { PATH: process.env.PATH, FAKE_ACP_SID: "acp-alias-1" },
+      registry: {
+        antigravity: { command: ["python3", script], enabled: false },
+        cursor: { command: ["python3", script], enabled: false },
+        claude: { command: ["python3", script], enabled: true },
+        codex: { command: ["python3", script], enabled: true }
+      }
+    })
+    activeRunners.push(runner)
+
+    const cases: Array<{
+      readonly runner?: string
+      readonly modelSelection: { readonly instanceId: string; readonly model: string }
+      readonly expected: string
+    }> = [
+      {
+        runner: "acp",
+        modelSelection: { instanceId: "openai-api", model: "openai/gpt-6.2-astra" },
+        expected: "codex"
+      },
+      {
+        runner: undefined,
+        modelSelection: { instanceId: "codex", model: "gpt-6.2-sol" },
+        expected: "codex"
+      },
+      {
+        runner: "acp",
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+        expected: "claude"
+      },
+      {
+        runner: undefined,
+        modelSelection: { instanceId: "anthropic-api", model: "anthropic/claude-opus-5-5" },
+        expected: "claude"
+      }
+    ]
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const c = cases[i]!
+      const sid = await runner.start(
+        makeJob({
+          attempt: `gate:shyamsivakumar/mac-ops#42:a${i + 1}`,
+          kind: "gate",
+          runner: c.runner,
+          modelSelection: c.modelSelection
+        }),
+        { externalSessionId: `acp-alias-${i + 1}` }
+      )
+      expect(runner.getSessionMeta(sid)?.runner).toBe(c.expected)
+    }
+
+    let totalEnded = 0
+    await waitFor(() => {
+      totalEnded += runner.drainEnded().length
+      return totalEnded >= cases.length ? true : null
+    })
+    expect(totalEnded).toBe(cases.length)
+
+    await expect(
+      runner.start(makeJob({ runner: "acp", modelSelection: { instanceId: "cursor", model: "gemini-4-neon" } }))
+    ).rejects.toMatchObject({ code: "runner_disabled" })
+    await expect(
+      runner.start(makeJob({ runner: "cursor", modelSelection: { instanceId: "openai-api", model: "openai/gpt-6.2-astra" } }))
+    ).rejects.toMatchObject({ code: "runner_disabled" })
   })
 
   test("ACPRunner isolateCommand passes target worktree to session/new while spawning from /", async () => {

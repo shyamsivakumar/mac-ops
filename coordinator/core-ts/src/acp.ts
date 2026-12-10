@@ -193,7 +193,7 @@ export const DEFAULT_ACP_REGISTRY: Readonly<Record<string, AcpRunnerSpec>> = {
     command: ["codex-acp"],
     mode: "agent-full-access",
     default_model: "gpt-6.2-sol[high]",
-    enabled: false
+    enabled: true
   }
 }
 
@@ -232,6 +232,25 @@ const isGateJob = (job?: AcpJob | null): boolean => {
 const jobModel = (job?: AcpJob | null): string | null => {
   const sel = job?.modelSelection ?? job?.model_selection
   return isRecord(sel) ? sOpt(sel.model) : null
+}
+
+const ACP_INSTANCE_ALIASES: Readonly<Record<string, string>> = {
+  claudeagent: "claude",
+  "anthropic-api": "claude",
+  anthropic: "claude",
+  claude: "claude",
+  codex: "codex",
+  "openai-api": "codex",
+  openai: "codex",
+  cursor: "cursor",
+  antigravity: "antigravity"
+}
+
+const normalizeModelInstanceRunner = (instanceId: string | null): string | null => {
+  if (!instanceId) return null
+  const key = instanceId.trim()
+  if (!key) return null
+  return ACP_INSTANCE_ALIASES[key.toLowerCase()] ?? key
 }
 
 const jobModelInstance = (job?: AcpJob | null): string | null => {
@@ -834,11 +853,14 @@ export class ACPRunner {
   }
 
   private resolveRunner(job: AcpJob | null, runnerName?: string | null): readonly [string, AcpRunnerSpec] {
+    const rawInstance = jobModelInstance(job)
+    const mappedInstance = normalizeModelInstanceRunner(rawInstance)
     const candidates = [
       runnerName,
       job?.runner,
       isRecord(job?.extra) ? sOpt(job.extra.acp_runner) : null,
-      jobModelInstance(job),
+      mappedInstance,
+      rawInstance,
       this.name
     ]
     for (const c of candidates) {

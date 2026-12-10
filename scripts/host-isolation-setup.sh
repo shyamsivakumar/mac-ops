@@ -129,7 +129,7 @@ for d in "${SHYAM_LOCKED_DIRS[@]}"; do
   fi
 done
 
-echo "==> Step 4: Copy read-only agy-acp & install @agentclientprotocol/claude-agent-acp"
+echo "==> Step 4: Copy read-only agy-acp & install @agentclientprotocol/claude-agent-acp and @agentclientprotocol/codex-acp"
 AGY_SRC="${SHYAM_HOME}/.local/opt/agy-acp/current"
 AGY_DST="${BUILDER_HOME}/.local/opt/agy-acp/current"
 if [[ -d "$AGY_SRC" ]]; then
@@ -152,13 +152,13 @@ done
 if [[ -n "$NPM_BIN" ]]; then
   NODE_DIR="$(dirname "$NPM_BIN")"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code"
+    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code @agentclientprotocol/codex-acp @openai/codex"
   else
-    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code
+    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code @agentclientprotocol/codex-acp @openai/codex
     chown -R "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin" "${BUILDER_HOME}/.local/lib"
   fi
 else
-  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp and @anthropic-ai/claude-code install" >&2
+  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp, @anthropic-ai/claude-code, @agentclientprotocol/codex-acp, and @openai/codex install" >&2
 fi
 
 BUILDER_KEYCHAIN="${BUILDER_HOME}/Library/Keychains/login.keychain-db"
