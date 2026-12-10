@@ -4,7 +4,6 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "gen": "bun run scripts/gen-schema.ts",
     "typecheck": "bun run tsc --noEmit",
     "test": "bun test",
     "build": "bun build --compile --minify src/cli.ts --outfile dist/coord"
