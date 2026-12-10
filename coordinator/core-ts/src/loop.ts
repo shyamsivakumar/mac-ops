@@ -429,7 +429,12 @@ export async function installCoordinator(opts: InstallOptions): Promise<InstallR
     const uid = typeof process.getuid === "function" ? process.getuid() : 501
     for (const lbl of [...plists.map((p) => p.label), ...(existsSync(m1Plist) ? [M1_HEALTH_LABEL] : [])]) {
       await runCmd(["launchctl", "bootout", `gui/${uid}/${lbl}`])
-      const res = await runCmd(["launchctl", "bootstrap", `gui/${uid}`, path.join(launchDir, `${lbl}.plist`)])
+      const plistPath = path.join(launchDir, `${lbl}.plist`)
+      let res = await runCmd(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
+      for (let attempt = 1; res.code !== 0 && attempt < 5; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 250))
+        res = await runCmd(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
+      }
       if (res.code !== 0) throw new Error(`launchctl bootstrap ${lbl} failed: ${res.stderr || res.stdout}`)
       reloadedLabels.push(lbl)
     }
