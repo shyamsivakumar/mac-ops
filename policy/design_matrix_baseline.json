@@ -1,9 +1,0 @@
-{
-  "import bin/coordq": ["bin/close_check.py", "bin/gate_bar.py", "bin/gate_policy.py", "bin/gate_vote.py", "bin/lane_briefs.py", "bin/proof_file.py", "bin/proof_run.py", "bin/scorecard", "bin/tick_health.py", "overnight/alarms.py"],
-  "import overnight/lane_driver.py": ["bin/inbox_worker.py", "bin/scorecard", "overnight/alarms.py", "overnight/stall.py"],
-  "writer T3 launch": ["bin/coordq", "bin/orb_bridge.py", "overnight/overnight"],
-  "writer decisions.json": ["bin/board.py", "bin/coordq", "bin/decision_queue.py", "bin/hourly_selftest.py", "bin/ticket", "overnight/alarms.py", "overnight/lane_driver.py", "overnight/stall.py"],
-  "import bin/journal.py": ["bin/inbox.py"], "import bin/ticket": ["overnight/alarms.py"],
-  "subprocess bin/coordq": ["bin/ticket"], "subprocess overnight/lane_driver.py": ["bin/scorecard"],
-  "writer lanes-ledger.json": ["overnight/lane_driver.py", "overnight/overnight"], "writer providers-blocked.json": ["bin/coordq", "bin/models.py"]
-}

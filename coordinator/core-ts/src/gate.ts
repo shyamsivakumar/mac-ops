@@ -1,197 +1,267 @@
-import { Effect, Schema } from "effect"
-import { asFinite, asNonEmptyString, asPosInt, isRecord, KNOWN_EVENTS, SHA_RE, splitLines, vendorOf, type UnknownRecord } from "./util"
-export { asNonEmptyString, asPosInt, isRecord, KNOWN_EVENTS, splitLines, vendorOf, type UnknownRecord }
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs"
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { runIsolationProbes } from "./sandbox"
+import { errMsg, execCmd, isRecord, SHA_RE, sha256Hex, sOpt, splitLines, type UnknownRecord, vendorOf } from "./state"
 
-export const UnknownShapeErrorSchema = Schema.Struct({ index: Schema.Int, event: Schema.NullOr(Schema.String), reason: Schema.NullOr(Schema.String) })
-export type UnknownShapeError = typeof UnknownShapeErrorSchema.Type
-export const GateVerdictSchema = Schema.Literals(["PASS", "FAIL", "SPLIT", "running", "none"])
-export type GateVerdict = typeof GateVerdictSchema.Type
-export const GateDecisionSchema = Schema.Struct({ verdict: GateVerdictSchema, unknown: Schema.Array(UnknownShapeErrorSchema), threads: Schema.Array(Schema.String), rejected: Schema.Array(Schema.String) })
-export type GateDecision = typeof GateDecisionSchema.Type
-export interface ParseReplyOptions { readonly provides?: boolean; readonly uiVisual?: boolean }
-export interface GateDecideOptions { readonly base?: string | null; readonly builderThread?: string | null; readonly builderModels?: Iterable<string>; readonly uiVisual?: boolean }
-export interface GateVerdictOptions extends GateDecideOptions { readonly unknown?: Array<UnknownShapeError> }
+export interface BlindGateInput {
+  readonly repo: string; readonly ticket: number | null; readonly pr: number | null; readonly head: string
+  readonly acceptanceCriteria: string; readonly diff: string; readonly checkCommand: string
+  readonly checkExitCode: number; readonly checkOutput: string; readonly uiVisual?: boolean
+}
 
-const FENCE_RE = /```.*?```/gs
-const JSON_BLOCK_RE = /```json\s*(\{.*?\})\s*```/gs
+export function boundText(text: string, maxChars: number, mode: "head" | "tail"): string {
+  const cap = Math.max(0, maxChars)
+  if (text.length <= cap) return text
+  const marker = `\n[...truncated ${text.length - cap} chars]\n`
+  return mode === "head" ? `${text.slice(0, cap)}${marker}` : `${marker}${text.slice(text.length - cap)}`
+}
+
+export function buildBlindGatePrompt(input: BlindGateInput): string {
+  const target = input.pr ? `${input.repo}#${input.pr}` : input.ticket ? `${input.repo}#${input.ticket}` : input.repo
+  const tags = [`CHECK: PASS|FAIL ${input.head}`, ...(input.uiVisual ? [`UI_VISUAL: PASS|FAIL ${input.head}`] : [])]
+  return [
+    `Blind review for ${target} at exact head ${input.head}.`,
+    "Judge strictly from the quoted acceptance criteria, git diff, and verbatim host check output below. Cite verbatim quotes for every finding.",
+    "", "## Acceptance Criteria", input.acceptanceCriteria.trim() || "(none provided)",
+    "", "## Git Diff", "```diff", boundText(input.diff.trimEnd(), 60_000, "head"), "```",
+    "", `## Host Check (${input.checkCommand}, exit ${input.checkExitCode})`, "```text", boundText(input.checkOutput.trimEnd(), 16_000, "tail"), "```",
+    "", "## Required Output Format",
+    '1. A ```json block: {"verdict":"PASS"|"FAIL","findings":[{"severity":"critical"|"major"|"minor"|null,"path":"...","line":null,"text":"..."}]}',
+    `2. Evidence line(s): ${tags.join(", ")}`,
+    "3. Final line: VERDICT: PASS or VERDICT: FAIL"
+  ].join("\n")
+}
+
+const FENCE_RE = /```.*?```/gs, JSON_BLOCK_RE = /```json\s*(\{.*?\})\s*```/gs
 const EVIDENCE_RE = /^[ \t]*(CHECK|PROVIDES|UI_VISUAL):[ \t]+(PASS|FAIL)\b(?:[ \t]+([0-9a-f]{40})\b)?/gm
 const VERDICT_LINE_RE = /^VERDICT:\s*(PASS|FAIL)\b/
-const VERDICT_EVS: ReadonlySet<string> = new Set(["gate", "gate_verdict", "review"])
-const VERDICTS: ReadonlySet<string> = new Set(["PASS", "FAIL", "SPLIT"])
-const SEVS: ReadonlySet<unknown> = new Set(["critical", "major", "minor", null])
-const GATE_EVENT_WORDS = ["gate", "review", "verdict"] as const
+type VerdictBlock = UnknownRecord & { verdict: string; findings: Array<UnknownRecord & { severity: string | null }> }
 
-const isValidFinding = (e: unknown): e is UnknownRecord & { severity: string; path: string; text: string } =>
-  isRecord(e) && typeof e.severity === "string" && typeof e.path === "string" && typeof e.text === "string" &&
+const isValidFinding = (e: unknown): e is UnknownRecord & { severity: string | null; path: string; text: string } =>
+  isRecord(e) && (e.severity === null || typeof e.severity === "string") && typeof e.path === "string" && typeof e.text === "string" &&
   Object.prototype.hasOwnProperty.call(e, "line") && (e.line === null || (typeof e.line === "number" && Number.isInteger(e.line)))
 
-export function parseReply(reply: string, head: string, opts?: ParseReplyOptions): "PASS" | "FAIL" | "CONFLICT" | null {
-  const provides = opts?.provides ?? true, uiVisual = opts?.uiVisual ?? false
+export function parseGateReply(reply: string, head: string, opts?: { provides?: boolean; uiVisual?: boolean }): "PASS" | "FAIL" | "CONFLICT" | null {
   if (typeof reply !== "string" || !head) return null
-  const nonempty = splitLines(reply).filter((ln) => ln.trim().length > 0)
-  const lastLine = nonempty[nonempty.length - 1]
-  const m = lastLine !== undefined ? VERDICT_LINE_RE.exec(lastLine.replace(/[*`_]/g, "")) : null
-  const terminal = m?.[1] ?? null
-
-  const jsonMatches = Array.from(reply.matchAll(JSON_BLOCK_RE), (match) => match[1] ?? "")
-  type VerdictBlock = UnknownRecord & { verdict: string; findings: Array<UnknownRecord & { severity: string }> }
+  const provides = opts?.provides ?? false, uiVisual = opts?.uiVisual ?? false
+  const nonempty = splitLines(reply).filter((l) => l.trim().length > 0), lastLine = nonempty[nonempty.length - 1]
+  const terminal = (lastLine ? VERDICT_LINE_RE.exec(lastLine.replace(/[*`_]/g, ""))?.[1] : undefined) ?? null
   let block: VerdictBlock | null = null
+  const jsonMatches = Array.from(reply.matchAll(JSON_BLOCK_RE), (m) => m[1] ?? "")
   for (let i = jsonMatches.length - 1; i >= 0; i -= 1) {
-    const raw = jsonMatches[i]
-    if (raw === undefined) continue
     try {
-      const p = JSON.parse(raw)
-      if (isRecord(p) && (p.verdict === "PASS" || p.verdict === "FAIL") && Array.isArray(p.findings) && p.findings.every(isValidFinding)) {
-        block = p as VerdictBlock; break
-      }
-    } catch { /* ignore invalid json */ }
+      const p = JSON.parse(jsonMatches[i]!)
+      if (isRecord(p) && (p.verdict === "PASS" || p.verdict === "FAIL") && Array.isArray(p.findings) && p.findings.every(isValidFinding)) { block = p as VerdictBlock; break }
+    } catch {}
   }
-
-  const lines = splitLines(reply.replace(FENCE_RE, "\n")).map((ln) => ln.trimEnd())
-  const plain = lines.map((ln) => ln.replace(/[*`]|(?<!\w)_|_(?!\w)/g, ""))
+  const lines = splitLines(reply.replace(FENCE_RE, "\n")).map((l) => l.trimEnd()), plain = lines.map((l) => l.replace(/[*`]|(?<!\w)_|_(?!\w)/g, ""))
   const statuses: Array<readonly [string, string]> = [], statusKeys = new Set<string>()
-  for (const match of plain.join("\n").matchAll(EVIDENCE_RE)) {
-    const [, tag, status, sha] = match
-    if (tag && status && (!sha || sha === head)) {
-      const key = `${tag}:${status}`
-      if (!statusKeys.has(key)) { statusKeys.add(key); statuses.push([tag, status]) }
-    }
+  for (const m of plain.join("\n").matchAll(EVIDENCE_RE)) {
+    const [, tag, status, sha] = m
+    if (tag && status && (!sha || sha === head)) { const k = `${tag}:${status}`; if (!statusKeys.has(k)) { statusKeys.add(k); statuses.push([tag, status]) } }
   }
-  const findings = block !== null ? [...block.findings] : []
   const outcome = block !== null ? (terminal === null || terminal === String(block.verdict) ? String(block.verdict) : "CONFLICT") : terminal
   if (outcome === "CONFLICT" || ((outcome === "PASS" || outcome === "FAIL") && statuses.some(([t, s]) => s === "FAIL" && (outcome === "PASS" || statusKeys.has(`${t}:PASS`))))) return "CONFLICT"
-
   const chk = `CHECK: PASS ${head}`, prv = `PROVIDES: PASS ${head}`, uiv = `UI_VISUAL: PASS ${head}`
-  const onlyMinor = terminal === "FAIL" && block !== null && findings.length > 0 && findings.every((f) => f.severity === "minor") &&
-    plain.includes(chk) && (!provides || plain.includes(prv)) && (!uiVisual || plain.includes(uiv)) && !statuses.some(([, s]) => s === "FAIL")
-  if (onlyMinor || (terminal === "PASS" && lines.includes(chk) && (!provides || lines.includes(prv)) && (!uiVisual || lines.includes(uiv)))) return "PASS"
+  const hasTags = (arr: ReadonlyArray<string>) => arr.includes(chk) && (!provides || arr.includes(prv)) && (!uiVisual || arr.includes(uiv))
+  const onlyMinor = terminal === "FAIL" && block !== null && block.findings.length > 0 && block.findings.every((f) => f.severity === "minor") && hasTags(plain) && !statuses.some(([, s]) => s === "FAIL")
+  if (onlyMinor || (terminal === "PASS" && hasTags(lines))) return "PASS"
   return terminal === "FAIL" ? "FAIL" : null
 }
 
-const baseOk = (want: string | null | undefined, out: string, d: UnknownRecord, tb: readonly [string | null, string | null]): boolean => {
-  if (!want) return true
-  if (SHA_RE.test(want)) return (d.base_sha || tb[1] || d.base || tb[0] || null) === want
-  const evBase = d.base || tb[0] || null
-  return out === "PASS" ? evBase === want : evBase === null || evBase === want
-}
+const KNOWN_VENDORS = new Set(["anthropic", "openai", "google", "xai", "moonshot", "deepseek", "zai", "qwen", "minimax", "cursor"])
+const normVendor = (v: string | null | undefined): string | null => { const s = sOpt(v); return !s ? null : vendorOf(s) ?? (KNOWN_VENDORS.has(s.toLowerCase()) ? s.toLowerCase() : null) }
 
-const trackHealth = (raw: UnknownRecord, d: UnknownRecord, overloaded: Map<string, boolean>): void => {
-  const rn = asNonEmptyString(d.runner) ?? asNonEmptyString(raw.runner) ?? asNonEmptyString(raw.actor) ?? ""
-  let ov = d.overloaded === true || d.over_admission === true
-  const ld = Object.prototype.hasOwnProperty.call(d, "load") ? asFinite(d.load) : asFinite(d.load1)
-  let adm = (["admission_load", "admission_line", "admission_threshold", "max_load"] as const).map((k) => asFinite(d[k])).find((v) => v !== null) ?? null
-  if (adm === null) { const cpus = asFinite(d.cpus); if (cpus !== null && cpus > 0) adm = 2.0 * cpus }
-  if (ld !== null && adm !== null && ld > adm) ov = true
-  overloaded.set(rn, ov)
-}
-
-const isLoadTimeout = (raw: UnknownRecord, d: UnknownRecord, overloaded: ReadonlyMap<string, boolean>): boolean => {
-  const vals = [raw.outcome, d.outcome, d.status, d.verdict, d.reason].filter((v): v is string => typeof v === "string").map((v) => v.trim().toLowerCase())
-  if (vals.includes("load_timeout")) return true
-  if (!vals.some((v) => v === "timed_out" || v === "timeout")) return false
-  const rn = asNonEmptyString(d.runner) ?? asNonEmptyString(raw.runner)
-  return Boolean(d.overload === true || d.overloaded === true || raw.overload === true || raw.overloaded === true || (rn ? overloaded.get(rn) === true : Array.from(overloaded.values()).some(Boolean)))
-}
-
-export function shapeError(raw: unknown): readonly [string | null, UnknownRecord, string | null] {
-  if (!isRecord(raw)) return [null, {}, "not_a_mapping"]
-  const ev = asNonEmptyString(raw.event)
-  if (ev === null) return [null, {}, "missing_event"]
-  if (raw.data !== undefined && raw.data !== null && !isRecord(raw.data)) return [ev, {}, "bad_data"]
-  const d: UnknownRecord = isRecord(raw.data) ? raw.data : {}
-  const sev = d.severity === undefined ? null : d.severity
-  const err = GATE_EVENT_WORDS.some((w) => ev.includes(w)) && !KNOWN_EVENTS.has(ev) ? "unknown_gate_event"
-    : ev === "gate_finding" && !SEVS.has(sev) ? "bad_finding_severity"
-    : ev === "prereview_findings" && Object.prototype.hasOwnProperty.call(d, "findings") && typeof d.findings !== "string" && !Array.isArray(d.findings) ? "bad_prereview_findings"
-    : null
-  return [ev, d, err]
-}
-
-const encodeKey = (tag: "i" | "a" | "t" | "u", val: unknown): string =>
-  typeof val === "string" ? `${tag}:s:${val}` : typeof val === "number" ? `${tag}:n:${val}` : typeof val === "boolean" ? `${tag}:b:${val}` : `${tag}:j:${JSON.stringify(val)}`
-
-export function decide(events: Iterable<unknown>, repo: string, pr: number, head: string, opts?: GateDecideOptions): GateDecision {
-  if (!asNonEmptyString(repo) || asPosInt(pr) === null || !asNonEmptyString(head)) return { verdict: "none", unknown: [], threads: [], rejected: [] }
-  const base = opts?.base ?? null, uiVisual = opts?.uiVisual ?? false, attPre = `gate:${repo}#${pr}:${head}`
-  const unk: Array<UnknownShapeError> = [], rej: Array<string> = [], outs: Array<string> = [], thrs: Array<string> = []
-  const bt = new Set<string>(asNonEmptyString(opts?.builderThread) ? [opts!.builderThread!] : [])
-  const bm = new Set<string>(opts?.builderModels ? Array.from(opts.builderModels).map(asNonEmptyString).filter((x): x is string => x !== null) : [])
-  const tm = new Map<string, string>(), tb = new Map<string, readonly [string | null, string | null]>(), itemAtt = new Map<unknown, string>()
-  const active = new Set<string>(), idxMap = new Map<string, Set<string>>(), overloaded = new Map<string, boolean>()
-
-  const track = (key: string | null, item: unknown, att: string | null, thr: string | null): void => {
-    for (const [tag, val] of [["i", item], ["a", att], ["t", thr]] as const) {
-      if (val !== null && val !== undefined && val !== "") {
-        const tagKey = encodeKey(tag, val)
-        if (key === null) { for (const k of idxMap.get(tagKey) ?? []) active.delete(k) }
-        else { let set = idxMap.get(tagKey); if (!set) { set = new Set(); idxMap.set(tagKey, set) }; set.add(key) }
-      }
-    }
-    if (key !== null) active.add(key)
+export function decideGate(
+  verdicts: ReadonlyArray<{ reply?: string; verdict?: string; reviewerModel?: string | null; thread?: string | null }>,
+  opts: { head: string; builderVendor?: string | null; builderThread?: string | null; uiVisual?: boolean }
+): { verdict: "PASS" | "FAIL" | "SPLIT" | "none"; rejected: string[] } {
+  const rejected: string[] = [], outs: string[] = [], bVendor = normVendor(opts.builderVendor)
+  for (const v of verdicts) {
+    if (opts.builderThread && v.thread && v.thread === opts.builderThread) { rejected.push("same_thread"); continue }
+    const rVendor = normVendor(v.reviewerModel)
+    if (bVendor && rVendor && bVendor === rVendor) { rejected.push("same_vendor"); continue }
+    let out: string | null = null
+    if (typeof v.reply === "string") {
+      const parsed = parseGateReply(v.reply, opts.head, { uiVisual: opts.uiVisual }); if (parsed === null) continue
+      out = parsed === "CONFLICT" ? "SPLIT" : parsed; if (v.verdict && v.verdict !== out) out = "SPLIT"
+    } else if (v.verdict === "PASS" || v.verdict === "FAIL" || v.verdict === "SPLIT") out = v.verdict
+    if (!out) continue
+    if (out === "PASS" && bVendor && !rVendor) { rejected.push("unknown_reviewer_vendor"); continue }
+    outs.push(out)
   }
+  const hasP = outs.includes("PASS"), hasF = outs.includes("FAIL"), hasS = outs.includes("SPLIT")
+  return { verdict: hasS || (hasP && hasF) ? "SPLIT" : hasF ? "FAIL" : hasP ? "PASS" : "none", rejected }
+}
 
-  let idx = -1
-  for (const raw of events) {
-    idx += 1
-    const [ev, d, err] = shapeError(raw)
-    if (err !== null || ev === null) { unk.push({ index: idx, event: ev, reason: err }); continue }
-    const row = raw as UnknownRecord, rRepo = row.repo, rPr = row.pr, rHead = row.head
-    const thr = asNonEmptyString(row.thread), item = row.item === undefined ? null : row.item, att = asNonEmptyString(row.attempt), kind = row.kind
-    const samePr = rRepo === repo && asPosInt(rPr) === pr, same = samePr && rHead === head
-    const effAtt = att ?? (item !== null ? (itemAtt.get(item) ?? null) : null)
-    if (item !== null && att) itemAtt.set(item, att)
-    if (ev === "runner_health") { trackHealth(row, d, overloaded); continue }
-    if (isLoadTimeout(row, d, overloaded)) { track(null, item, effAtt, thr); continue }
-    if (ev === "launched" || ev === "attempt_started") {
-      const rawModel = asNonEmptyString(row.model)
-      if (thr && rawModel) tm.set(thr, rawModel)
-      if (thr && (d.base || d.base_sha)) tb.set(thr, [asNonEmptyString(d.base), asNonEmptyString(d.base_sha)])
-      if (samePr && (kind === "build" || kind === "fix" || kind === "continue")) { if (thr) bt.add(thr); if (same && rawModel) bm.add(rawModel) }
-    }
-    const rowBaseOk = !base || !d.base || d.base === base, attOk = att !== null && (att === attPre || att.startsWith(`${attPre}:`))
-    if (((ev === "gate_queued" && same) || ((ev === "attempt_started" || ev === "activity_started") && ((same && kind === "gate") || attOk))) && rowBaseOk) {
-      track(item !== null ? encodeKey("i", item) : att ? encodeKey("a", att) : encodeKey("u", idx), item, effAtt, thr)
-    } else if (ev === "launched" && same && kind === "gate") {
-      track(null, item, effAtt, null)
-      if (rowBaseOk) track(thr ? encodeKey("t", thr) : item !== null ? encodeKey("i", item) : encodeKey("u", idx), item, effAtt, thr)
-    } else if (ev === "attempt_ended" || ev === "job_ended" || ev === "activity_ended") {
-      track(null, item, effAtt, thr)
-    } else if ((VERDICT_EVS.has(ev) || ev === "gate_finding") && kind !== "prereview") {
-      if (!asNonEmptyString(rRepo) || asPosInt(rPr) === null || !asNonEmptyString(rHead)) { unk.push({ index: idx, event: ev, reason: "bad_verdict_target" }); continue }
-      if (!same) continue
-      let out: string | null = null
-      if (ev === "gate_finding") {
-        const sev = d.severity, txt = d.text
-        const parsed = (sev === undefined || sev === null) && typeof txt === "string" ? parseReply(txt, head, { uiVisual }) : null
-        out = sev === "critical" || sev === "major" ? "FAIL" : parsed === "CONFLICT" ? "SPLIT" : parsed === "FAIL" ? "FAIL" : null
-      } else {
-        const reply = (["reply", "text", "lines"] as const).map((f) => d[f]).find((v) => v !== undefined && v !== null)
-        const decl = d.verdict
-        if ((reply !== undefined && typeof reply !== "string") || (decl !== undefined && decl !== null && (typeof decl !== "string" || !VERDICTS.has(decl))) || (reply === undefined && (decl === undefined || decl === null))) {
-          unk.push({ index: idx, event: ev, reason: "bad_verdict_payload" }); continue
+export async function checkAgentRulesCap(repoRoot: string, nowDate?: string): Promise<{
+  ok: boolean; wordCount: number; ruleCount: number; expired: string[]; missingRefs: string[]; detail: string
+}> {
+  const root = path.resolve(repoRoot), rulesFile = path.join(root, "coordinator", "config", "AGENT-RULES.md")
+  if (!existsSync(rulesFile)) return { ok: false, wordCount: 0, ruleCount: 0, expired: [], missingRefs: ["coordinator/config/AGENT-RULES.md"], detail: "Missing coordinator/config/AGENT-RULES.md" }
+  const text = await readFile(rulesFile, "utf8"), today = nowDate ?? new Date().toISOString().slice(0, 10)
+  const wordCount = text.trim() ? text.trim().split(/\s+/).length : 0, rules = splitLines(text).filter((l) => /^\s*\d+\.\s+/.test(l))
+  const expired: string[] = [], missingRefs: string[] = [], seen = new Set<string>()
+  rules.forEach((line, i) => {
+    const m = /\[expires:\s*(\d{4}-\d{2}-\d{2})\]\s*$/.exec(line)
+    if (!m?.[1]) expired.push(`rule#${i + 1}:missing-expiry`); else if (m[1] < today) expired.push(m[1])
+  })
+  for (const m of text.matchAll(/`([^`\n]+)`/g)) {
+    const ref = m[1]?.trim() ?? ""
+    if (!ref || ref.includes(" ") || ref.includes("://") || ref.startsWith("/") || ref.startsWith("~") || ref.includes("*")) continue
+    if (!(ref.includes("/") || /\.(?:md|ts|py|json|sh)$/.test(ref)) || seen.has(ref)) continue
+    seen.add(ref); if (!existsSync(path.join(root, ref))) missingRefs.push(ref)
+  }
+  const ok = rules.length <= 8 && wordCount <= 250 && expired.length === 0 && missingRefs.length === 0
+  return { ok, wordCount, ruleCount: rules.length, expired, missingRefs, detail: ok ? `${rules.length}/8 rules, ${wordCount}/250 words, 0 expired, 0 missing refs` : `rules=${rules.length}/8 words=${wordCount}/250 expired=${expired.length} missingRefs=${missingRefs.length}` }
+}
+
+const walkFiles = async (dir: string, root: string, out: string[]) => {
+  for (const e of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    const f = path.join(dir, e.name); if (e.isDirectory()) await walkFiles(f, root, out); else out.push(path.relative(root, f).split(path.sep).join("/"))
+  }
+}
+
+export async function checkNoCiWorkflows(repoRoot: string): Promise<{ ok: boolean; files: string[]; detail: string }> {
+  const root = path.resolve(repoRoot), found: string[] = [], gh = path.join(root, ".github", "workflows")
+  const ghSt = existsSync(gh) ? await stat(gh).catch(() => null) : null
+  if (ghSt?.isDirectory()) await walkFiles(gh, root, found); else if (ghSt) found.push(".github/workflows")
+  for (const name of await readdir(root).catch(() => [] as string[])) {
+    if (!name.startsWith(".woodpecker")) continue
+    const full = path.join(root, name), wst = await stat(full).catch(() => null)
+    if (wst?.isDirectory()) await walkFiles(full, root, found); else if (wst) found.push(name)
+  }
+  found.sort()
+  return { ok: found.length === 0, files: found, detail: found.length === 0 ? "0 forbidden workflow files" : `Forbidden workflow files: ${found.join(", ")}` }
+}
+
+const globToRe = (pat: string): RegExp => new RegExp(`^${[...pat].map((c) => (c === "*" ? ".*" : c === "?" ? "." : "\\^$.|+()[]{}".includes(c) ? `\\${c}` : c)).join("")}$`)
+
+export async function checkFindingRules(
+  repoRoot: string, rulesPath?: string, files?: ReadonlyArray<string | { path: string; content?: string }> | Readonly<Record<string, string>>
+): Promise<{ ok: boolean; checkedFiles: number; violations: Array<{ ruleId: string; path: string; message: string }> }> {
+  const root = path.resolve(repoRoot), rPath = path.resolve(rulesPath ?? path.join(root, "scripts", "finding_rules.json"))
+  const raw = JSON.parse(await readFile(rPath, "utf8")) as unknown
+  if (!Array.isArray(raw)) throw new Error(`Finding rules file ${rPath} must be an array`)
+  const rules = raw.map((r) => {
+    if (!isRecord(r) || typeof r.id !== "string" || r.check !== "grep" || typeof r.paths !== "string" || typeof r.pattern !== "string" || typeof r.message !== "string") throw new Error("Invalid finding rule")
+    return { id: r.id, paths: r.paths, pattern: r.pattern, scope: r.scope === "file" ? "file" as const : "added" as const, message: r.message }
+  })
+  const git = (args: ReadonlyArray<string>) => execCmd(["git", "-C", root, ...args]).catch(() => ({ code: 1, stdout: "", stderr: "" }))
+  const normRel = (p: string) => (path.isAbsolute(p) ? path.relative(root, p) : p).split(path.sep).join("/")
+  const entries: Array<{ relPath: string; content?: string }> = [], untracked = new Set<string>(); let mergeBase: string | null = null
+  if (files === undefined) {
+    const [mb, hr, ls] = await Promise.all([git(["merge-base", "origin/main", "HEAD"]), git(["rev-parse", "--verify", "HEAD"]), git(["ls-files", "--others", "--exclude-standard"])])
+    mergeBase = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : hr.code === 0 && hr.stdout.trim() ? "HEAD" : null
+    const seen = new Set<string>()
+    for (const r of await Promise.all((mergeBase ? [["diff", "--name-only", mergeBase]] : [["diff", "--name-only"], ["diff", "--cached", "--name-only"]]).map(git))) if (r.code === 0) for (const l of splitLines(r.stdout)) if (l.trim()) seen.add(l.trim().split(path.sep).join("/"))
+    if (ls.code === 0) for (const l of splitLines(ls.stdout)) if (l.trim()) { const n = l.trim().split(path.sep).join("/"); seen.add(n); untracked.add(n) }
+    for (const rel of [...seen].sort()) entries.push({ relPath: rel })
+  } else if (Array.isArray(files)) for (const f of files) entries.push(typeof f === "string" ? { relPath: normRel(f) } : { relPath: normRel(f.path), content: f.content })
+  else if (isRecord(files)) for (const [k, c] of Object.entries(files)) if (typeof c === "string") entries.push({ relPath: normRel(k), content: c })
+
+  let addedMap: Map<string, string> | null = null; const fileCache = new Map<string, string | null>()
+  const readTarget = async (e: { relPath: string; content?: string }, scope: "added" | "file"): Promise<string | null> => {
+    if (e.content !== undefined) return e.content
+    if (scope === "added" && files === undefined && !untracked.has(e.relPath)) {
+      if (!addedMap) {
+        const d = await git(mergeBase ? ["diff", "-U0", mergeBase] : ["diff", "-U0", "--cached"]), acc = new Map<string, string[]>(); let cur: string | null = null
+        for (const l of splitLines(d.stdout)) {
+          if (l.startsWith("diff --git ")) cur = null
+          else if (l.startsWith("+++ ")) { const t = l.slice(4).trim(); cur = t === "/dev/null" ? null : (t.startsWith("b/") ? t.slice(2) : t); if (cur && !acc.has(cur)) acc.set(cur, []) }
+          else if (cur && l.startsWith("+")) acc.get(cur)!.push(l.slice(1))
         }
-        const parsed = typeof reply === "string" ? parseReply(reply, head, { uiVisual }) : null
-        out = parsed === "CONFLICT" ? "SPLIT" : parsed
+        addedMap = new Map(Array.from(acc, ([k, v]) => [k, v.join("\n")]))
       }
-      if (out === null) continue
-      if (!baseOk(base, out, d, thr ? (tb.get(thr) ?? [null, null]) : [null, null])) { rej.push("base_mismatch"); continue }
-      const evBt = new Set(bt); const dBt = asNonEmptyString(d.builder_thread); if (dBt) evBt.add(dBt)
-      const evBm = new Set(bm); const dBm = asNonEmptyString(d.builder_model); if (dBm) evBm.add(dBm)
-      if (Array.isArray(d.builder_models)) for (const m of d.builder_models) { const sm = asNonEmptyString(m); if (sm) evBm.add(sm) }
-      const rvs = new Set([d.reviewer_model, row.model, thr ? tm.get(thr) : null].map(asNonEmptyString).map((s) => (s ? vendorOf(s) : null)).filter((v): v is string => v !== null))
-      const bvs = new Set(Array.from(evBm).map(vendorOf).filter((v): v is string => v !== null))
-      if (thr && evBt.has(thr)) rej.push("same_thread")
-      else if (Array.from(rvs).some((v) => bvs.has(v))) rej.push("same_vendor")
-      else if (out === "PASS" && bvs.size > 0 && rvs.size === 0) rej.push("unknown_reviewer_vendor")
-      else { track(null, item, effAtt, thr); outs.push(out); if (thr && !thrs.includes(thr)) thrs.push(thr) }
+      return addedMap.get(e.relPath) ?? null
     }
+    if (!fileCache.has(e.relPath)) { const full = path.join(root, e.relPath); fileCache.set(e.relPath, existsSync(full) && (await stat(full).catch(() => null))?.isFile() ? await readFile(full, "utf8") : null) }
+    return fileCache.get(e.relPath) ?? null
   }
-  const hasPass = outs.includes("PASS"), hasFail = outs.includes("FAIL"), hasSplit = outs.includes("SPLIT")
-  const finalVerdict: GateVerdict = hasSplit || (hasPass && hasFail) ? "SPLIT" : hasFail ? "FAIL" : hasPass ? (active.size > 0 ? "running" : "PASS") : active.size > 0 ? "running" : "none"
-  return { verdict: finalVerdict, unknown: unk, threads: thrs, rejected: rej }
+  const violations: Array<{ ruleId: string; path: string; message: string }> = []
+  for (const r of rules) { const pRe = globToRe(r.paths), patRe = new RegExp(r.pattern); for (const e of entries) if (pRe.test(e.relPath)) { const txt = await readTarget(e, r.scope); if (txt !== null && patRe.test(txt)) violations.push({ ruleId: r.id, path: e.relPath, message: r.message }) } }
+  return { ok: violations.length === 0, checkedFiles: entries.length, violations }
 }
 
-export function verdict(events: Iterable<unknown>, repo: string, pr: number, head: string, opts?: GateVerdictOptions): GateVerdict {
-  const res = decide(events, repo, pr, head, opts); if (opts?.unknown) opts.unknown.push(...res.unknown); return res.verdict
+const HEX64_RE = /^[0-9a-f]{64}$/
+const isValidImg = (b: Uint8Array): boolean =>
+  b.byteLength >= 12 && (
+    (b.byteLength >= 33 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && String.fromCharCode(b[12]!, b[13]!, b[14]!, b[15]!) === "IHDR") ||
+    (b[0] === 0xff && b[1] === 0xd8 && b[b.byteLength - 2] === 0xff && b[b.byteLength - 1] === 0xd9) ||
+    (String.fromCharCode(b[0]!, b[1]!, b[2]!, b[3]!) === "RIFF" && String.fromCharCode(b[8]!, b[9]!, b[10]!, b[11]!) === "WEBP")
+  )
+const safeRel = (rel: unknown): rel is string => typeof rel === "string" && Boolean(rel) && !rel.includes("\0") && !path.isAbsolute(rel) && !rel.startsWith("\\") && !rel.split(/[\\/]+/).includes("..")
+
+export function recordUiManifest(uiDir: string, opts: { readonly repo: string; readonly head: string; readonly entries: Iterable<{ readonly path: string; readonly viewport: string; readonly route: string } | readonly [string, string, string]> }) {
+  if (!opts.repo.trim() || !SHA_RE.test(opts.head)) throw new Error("invalid repo or head sha")
+  const rootReal = realpathSync(uiDir), screenshots: Array<{ path: string; route: string; viewport: string; sha256: string; bytes: number }> = []
+  for (const entry of opts.entries) {
+    let rel: string, viewport: string, route: string
+    if (Array.isArray(entry)) { [rel, viewport, route] = entry } else { ({ path: rel, viewport, route } = entry as { path: string; viewport: string; route: string }) }
+    if (!safeRel(rel) || !viewport || !route) throw new Error(`invalid manifest entry: ${String(rel)}`)
+    const target = realpathSync(path.resolve(rootReal, rel)); if (!target.startsWith(`${rootReal}${path.sep}`)) throw new Error(`path escapes ui_dir: ${rel}`)
+    const raw = readFileSync(target); if (!isValidImg(raw)) throw new Error(`invalid image header: ${rel}`)
+    screenshots.push({ path: rel.split(path.sep).join("/").replace(/^\.\//, ""), route, viewport, sha256: sha256Hex(raw), bytes: raw.byteLength })
+  }
+  if (screenshots.length === 0) throw new Error("at least one screenshot is required")
+  const manifest = { schema_version: 1 as const, repo: opts.repo, head: opts.head, captured_at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"), screenshots }
+  writeFileSync(path.join(rootReal, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8")
+  return manifest
 }
-export const decideEffect = (...args: Parameters<typeof decide>): Effect.Effect<GateDecision> => Effect.sync(() => decide(...args))
+
+function validateManifestCore(data: unknown, opts: { expectedHead: string; expectedRepo?: string | null; minScreenshots?: number }, getBytes: (rel: string) => Uint8Array | string) {
+  if (!SHA_RE.test(opts.expectedHead)) return { ok: false, errors: ["invalid expected_head"] }
+  if (!isRecord(data) || data.schema_version !== 1 || !Array.isArray(data.screenshots)) return { ok: false, errors: ["malformed manifest schema"] }
+  const errors: string[] = [], min = opts.minScreenshots ?? 1
+  if (data.head !== opts.expectedHead) errors.push(`head mismatch: expected ${opts.expectedHead}`)
+  if (opts.expectedRepo != null && data.repo !== opts.expectedRepo) errors.push("repo mismatch")
+  if (data.screenshots.length < min) errors.push(`too few screenshots: ${data.screenshots.length} < ${min}`)
+  data.screenshots.forEach((item, idx) => {
+    if (!isRecord(item) || !safeRel(item.path) || typeof item.route !== "string" || typeof item.viewport !== "string" || typeof item.sha256 !== "string" || !HEX64_RE.test(item.sha256) || typeof item.bytes !== "number" || item.bytes < 1) { errors.push(`screenshot[${idx}] malformed`); return }
+    const got = getBytes(item.path); if (typeof got === "string") { errors.push(got); return }
+    if (!isValidImg(got)) { errors.push(`invalid image header: ${item.path}`); return }
+    if (got.byteLength !== item.bytes) errors.push(`byte size mismatch: ${item.path}`)
+    if (sha256Hex(got) !== item.sha256) errors.push(`sha256 mismatch: ${item.path}`)
+  })
+  return { ok: errors.length === 0, errors, ...(errors.length === 0 ? { manifest: data } : {}) }
+}
+
+export const verifyManifestObject = (manifest: unknown, files: Readonly<Record<string, string | Uint8Array>>, opts: { expectedHead: string; expectedRepo?: string | null; minScreenshots?: number }) =>
+  validateManifestCore(manifest, opts, (rel) => Object.hasOwn(files, rel) ? (typeof files[rel] === "string" ? Buffer.from(files[rel], "base64") : files[rel]!) : `missing screenshot: ${rel}`)
+
+export function verifyUiManifest(uiDir: string, opts: { expectedHead: string; expectedRepo?: string | null; minScreenshots?: number }) {
+  if (!existsSync(uiDir)) return { ok: false, errors: ["missing manifest.json"] }
+  let rootReal: string; try { rootReal = realpathSync(uiDir); if (!statSync(rootReal).isDirectory()) return { ok: false, errors: ["missing manifest.json"] } } catch { return { ok: false, errors: ["missing manifest.json"] } }
+  const mPath = path.join(rootReal, "manifest.json"); if (!existsSync(mPath)) return { ok: false, errors: ["missing manifest.json"] }
+  let data: unknown; try { data = JSON.parse(readFileSync(mPath, "utf8")) } catch { return { ok: false, errors: ["malformed manifest.json"] } }
+  return validateManifestCore(data, opts, (rel) => { const t = path.resolve(rootReal, rel); if (!t.startsWith(`${rootReal}${path.sep}`) || !existsSync(t)) return `missing screenshot: ${rel}`; try { return readFileSync(t) } catch { return `unreadable screenshot: ${rel}` } })
+}
+
+export async function runCheckSuite(opts: { repoRoot: string; coreTsDir?: string; full?: boolean; dryRun?: boolean; proofPath?: string }): Promise<{
+  ok: boolean; elapsed_ms: number; checks: Array<{ name: string; ok: boolean; status: "PASS" | "FAIL" | "SKIP"; detail: string }>
+}> {
+  const t0 = performance.now(), repoRoot = path.resolve(opts.repoRoot), coreTsDir = path.resolve(opts.coreTsDir ?? path.join(repoRoot, "coordinator", "core-ts"))
+  const runOne = async (name: string, fn: () => Promise<{ ok: boolean; status?: "PASS" | "FAIL" | "SKIP"; detail: string }>) => {
+    try { const r = await fn(); return { name, ok: r.ok, status: r.status ?? (r.ok ? "PASS" as const : "FAIL" as const), detail: r.detail } }
+    catch (err) { return { name, ok: false, status: "FAIL" as const, detail: errMsg(err) } }
+  }
+  const failDetail = (r: { code: number; stdout: string; stderr: string }) => {
+    const combined = [r.stdout.trim(), r.stderr.trim()].filter(Boolean).join("\n")
+    return combined ? boundText(combined, 4000, "tail") : `exit ${r.code}`
+  }
+  const tasks = [
+    runOne("no_ci_workflows", () => checkNoCiWorkflows(repoRoot)),
+    runOne("finding_rules", async () => { const r = await checkFindingRules(repoRoot); return { ok: r.ok, detail: r.ok ? `${r.checkedFiles} file(s) clean` : r.violations.map((v) => `${v.ruleId}: ${v.path}`).join("; ") } }),
+    runOne("agent_rules_cap", () => checkAgentRulesCap(repoRoot)),
+    runOne("typecheck", async () => { const r = await execCmd(["bun", "run", "tsc", "--noEmit"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? "tsc --noEmit passed" : failDetail(r) } }),
+    runOne("tests", async () => { const r = await execCmd(["bun", "test"], { cwd: coreTsDir }); return { ok: r.code === 0, detail: r.code === 0 ? splitLines(r.stdout)[0] ?? "bun test passed" : failDetail(r) } })
+  ]
+  if (opts.full) tasks.push(runOne("isolation_probes", async () => { const r = await runIsolationProbes(); return { ok: r.status === "PASS" && r.vacuous === 0, status: r.status, detail: `status=${r.status} vacuous=${r.vacuous}` } }))
+  const checks = await Promise.all(tasks), ok = checks.every((c) => c.ok), elapsed_ms = Math.round(performance.now() - t0)
+  if (opts.proofPath && !opts.dryRun) {
+    const resolved = path.resolve(opts.proofPath); await mkdir(path.dirname(resolved), { recursive: true })
+    await writeFile(resolved, [`# Coordinator Check Receipt`, `- Overall: **${ok ? "PASS" : "FAIL"}**`, `- Elapsed: ${elapsed_ms}ms`, "", ...checks.map((c) => `- ${c.name}: **${c.status}** (${c.detail})`)].join("\n") + "\n", "utf8")
+  }
+  return { ok, elapsed_ms, checks }
+}

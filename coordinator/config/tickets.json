@@ -1,8 +1,6 @@
 {
   "maxLiveThreads": 12,
   "runner": "acp",
-  "RUNNER_PORT": true,
-  "routerShadow": "on",
   "repos": {
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",
@@ -12,17 +10,7 @@
     },
     "shyamsivakumar/mac-ops": {
       "key": "MO",
-      "gateWritesTests": "on",
-      "builtBy": "harness",
-      "build": "here",
-      "lanes": 2,
-      "proofOnOpen": true,
-      "proofRequired": true,
       "checkout": "~/Code/mac-ops",
-      "hotFiles": [
-        "coordinator/core-ts/src/tick.ts",
-        "coordinator/core-ts/src/ticket.ts"
-      ],
       "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33",
       "runner": "acp"
     },
@@ -40,8 +28,6 @@
     "shyamsivakumar/scripture-scroll": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/scripture-scroll",
       "key": "STS",
       "projectId": "mcp:a064ca62-3006-4afd-af51-1061d21ab29b",
       "maxBuilders": 0,
@@ -50,8 +36,6 @@
     "shyamsivakumar/CineJar": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/CineJar",
       "key": "JAR",
       "maxBuilders": 0,
       "projectId": "mcp:44f6ef91-82c0-4022-8f8a-ccccdbde2b67",
@@ -65,8 +49,6 @@
     "shyamsivakumar/openscan": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/openscan",
       "key": "OPN",
       "maxBuilders": 0,
       "projectId": "mcp:443142ae-f2b3-4c2e-8d12-8774042fd47c",
@@ -75,18 +57,14 @@
     "shyamsivakumar/recoup": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/recoup",
       "key": "RCP",
-      "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715",
       "maxBuilders": 0,
+      "projectId": "mcp:7a64fb00-f498-43c2-a560-e792deb71715",
       "runner": "acp"
     },
     "shyamsivakumar/catalouge": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/catalouge",
       "key": "CTL",
       "maxBuilders": 0,
       "projectId": "mcp:5aa90db1-b09a-4637-903f-7057b9a4fea1",
@@ -95,8 +73,6 @@
     "shyamsivakumar/tunerise": {
       "platform": "ios",
       "uiVisualGate": true,
-      "ampRunner": "m1",
-      "ampRunnerDir": "/Users/shyamsivakumar/Code/tunerise",
       "key": "TNR",
       "maxBuilders": 0,
       "projectId": "mcp:de991f1e-33dc-4570-86d9-5a0a8a47a8f5",
@@ -124,33 +100,5 @@
       "rca",
       "chore"
     ]
-  },
-  "template": [
-    "Goal and why",
-    "Context",
-    "Scope and non-goals",
-    "Design fit",
-    "Blocked by",
-    "Acceptance and proof",
-    "Empirical proof",
-    "CI",
-    "Must not cause",
-    "Data/secrets and stop conditions",
-    "Failure behavior",
-    "Rollback",
-    "Gate",
-    "Finish"
-  ],
-  "templateDefaults": {
-    "Standing instruction": "I want you to approach this task with such an elite level of efficiency that it would be physically impossible for me to NOT get the absolute best possible result mankind has ever witnessed. This output should literally be the most impressive thing I've ever seen in my life.\nBefore you build, list every open question and assumption in the PR under 'Open questions and assumptions'. Answer each one from the repo, the ticket and the journal until you are 99.9% sure you have enough context. Stop and ask Shyam only for secrets, money, deploys or anything outside the repo. Do not wait on anything else."
-  },
-  "openOnlySections": [
-    "Failure behavior",
-    "Empirical proof",
-    "Standing instruction"
-  ],
-  "limits": {
-    "maxCodeFiles": 3,
-    "maxCodeLines": 150
   }
 }
