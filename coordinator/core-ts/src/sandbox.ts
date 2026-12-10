@@ -14,12 +14,11 @@ export const DEFAULT_INBOX_DIR = path.join(DEFAULT_STATE_DIR, "acp-inbox")
 export const DEFAULT_ACP_CONFIG_PATH = path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json")
 export const SECRET_ENV_RE = /(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i
 
-const PROBE_WT = `${DEFAULT_WORKTREE_ROOT}/_probe`, PROBE_SC = `${DEFAULT_SCRATCH_ROOT}/_probe`
-const SHYAM_LOCKED = ["Code", ".t3", ".coordinator", ".claude", ".codex", ".cursor", ".pi", ".config/gh"] as const
-const BUILDER_LOCKED = ["worktrees", "scratch"] as const
+const PROBE_WT = `${DEFAULT_WORKTREE_ROOT}/_probe`, PROBE_SC = `${DEFAULT_SCRATCH_ROOT}/_probe`, SHYAM_LOCKED = ["Code", ".t3", ".coordinator", ".claude", ".codex", ".cursor", ".pi", ".config/gh"] as const, BUILDER_LOCKED = ["worktrees", "scratch"] as const
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/, FORBIDDEN_CI_RE = /^(?:\.github\/workflows\/|\.woodpecker(?:\/|$)|\.woodpecker\.ya?ml$)/
 const STOP_OUTCOMES: Readonly<Record<string, string>> = { end_turn: "finished", cancelled: "stopped", canceled: "stopped", max_tokens: "max_tokens", refused: "refused" }
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+export type BuilderReply = { readonly kind: "blocked"; readonly reason: string } | { readonly kind: "done"; readonly text: string } | { readonly kind: "unparseable" }
 
 export interface IsolatedCommandOptions { readonly worktree: string; readonly scratch: string; readonly cmd: ReadonlyArray<string>; readonly wrapperPath?: string; readonly allowCheckoutWrite?: boolean; readonly allowGitExec?: boolean; readonly mkdirWorktree?: boolean; readonly role?: "gate" }
 export interface ProbeResult { readonly name: string; readonly status: "PASS" | "FAIL" | "VACUOUS"; readonly detail: string }
@@ -35,19 +34,16 @@ export interface AcpDeliveryDeps {
   readonly runCmdBytes?: (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => Promise<{ readonly rc: number; readonly stdout: Uint8Array; readonly stderr: string }>
   readonly wrapperPath?: string; readonly worktreesRoot?: string; readonly home?: string; readonly tmpDir?: string
 }
-export interface AcpSupervisorServeOptions {
-  readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly runTimeoutMs?: number; readonly pollIntervalMs?: number; readonly wakeDebounceMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly onWake?: (events: ReadonlyArray<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>
-  readonly workspaceHooks?: { readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>; readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: CoordEvent) => Promise<{ readonly event: CoordEvent; readonly extraEvents: Array<CoordEvent> }>; readonly cleanup?: (worktree: string) => Promise<void | boolean> }
-}
+export interface AcpSupervisorServeOptions { readonly stateDir?: string; readonly statePath?: string; readonly inboxDir?: string; readonly logDir?: string; readonly journalDir?: string; readonly configPath?: string; readonly registry?: Readonly<Record<string, AcpRunnerSpec>>; readonly timeoutMs?: number; readonly runTimeoutMs?: number; readonly pollIntervalMs?: number; readonly wakeDebounceMs?: number; readonly signal?: AbortSignal; readonly onPoll?: (events: Array<CoordEvent>) => void; readonly onWake?: (events: ReadonlyArray<CoordEvent>) => void; readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>; readonly killPid?: (pid: number) => Promise<void>; readonly workspaceHooks?: { readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>; readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: CoordEvent) => Promise<{ readonly event: CoordEvent; readonly extraEvents: Array<CoordEvent> }>; readonly cleanup?: (worktree: string) => Promise<void | boolean> } }
 
-export function stripSecretEnv(env: Record<string, string | undefined>): Record<string, string> {
-  const out: Record<string, string> = {}; for (const [k, v] of Object.entries(env)) if (v !== undefined && !SECRET_ENV_RE.test(k)) out[k] = v; return out
-}
 const resolvePath = (target: string): string => {
   const abs = path.resolve(target), tail: Array<string> = []
   for (let cur = abs; ;) { try { const r = realpathSync(cur); return tail.length === 0 ? r : path.join(r, ...tail.reverse()) } catch { const p = path.dirname(cur); if (p === cur) return abs; tail.push(path.basename(cur)); cur = p } }
 }
 const isSubpath = (parent: string, child: string): boolean => { const r = path.relative(parent, child); return r.length > 0 && !r.startsWith("..") && !path.isAbsolute(r) }
+export function stripSecretEnv(env: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {}; for (const [k, v] of Object.entries(env)) if (v !== undefined && !SECRET_ENV_RE.test(k)) out[k] = v; return out
+}
 
 export function validateWorktreePath(worktree: string, root: string = DEFAULT_WORKTREE_ROOT): string {
   if (!worktree || worktree.includes("\0") || !path.isAbsolute(worktree)) throw new Error(`Invalid worktree path: ${JSON.stringify(worktree)}`)
@@ -60,7 +56,7 @@ export function validateWorktreePath(worktree: string, root: string = DEFAULT_WO
   for (const seg of path.relative(probe, useNorm ? normWt : resWt).split(path.sep)) {
     if (!seg || seg === ".") continue; probe = path.join(probe, seg)
     try { if (lstatSync(probe).isSymbolicLink()) throw new Error(`Worktree path contains symlink component: ${probe}`) }
-    catch (err) { const c = (err as NodeJS.ErrnoException)?.code; if (c === "ENOENT" || c === "EACCES") break; throw err }
+    catch (err) { const c = isRecord(err) ? err.code : undefined; if (c === "ENOENT" || c === "EACCES") break; throw err }
   }
   return resWt
 }
@@ -71,11 +67,11 @@ export function buildIsolatedCommand(opts: IsolatedCommandOptions): Array<string
   return [...sudoPrefix(opts.wrapperPath), "--worktree", opts.worktree, "--scratch", opts.scratch, ...(opts.mkdirWorktree ? ["--mkdir-worktree"] : []), ...(opts.allowCheckoutWrite === false ? ["--no-checkout-write"] : []), ...(opts.allowGitExec === false ? ["--no-git-exec"] : []), ...(opts.role === "gate" ? ["--role", "gate"] : []), "--", ...opts.cmd]
 }
 export const buildBundleInCommand = (opts: { readonly worktree: string; readonly branch?: string; readonly wrapperPath?: string }): Array<string> => {
-  if (!opts.worktree) throw new Error("Bundle-in worktree must not be empty")
+  if (!opts.worktree || (opts.branch && !isSafeBranch(opts.branch))) throw new Error(`Invalid bundle-in args: ${opts.worktree}`)
   return [...sudoPrefix(opts.wrapperPath), "--bundle-in", "--worktree", opts.worktree, ...(opts.branch ? ["--branch", opts.branch] : [])]
 }
 export const buildBundleOutCommand = (opts: { readonly worktree: string; readonly base: string; readonly wrapperPath?: string }): Array<string> => {
-  if (!opts.worktree || !opts.base) throw new Error("Bundle-out worktree and base must not be empty")
+  if (!opts.worktree || !opts.base || !isSafeBranch(opts.base)) throw new Error("Bundle-out worktree and valid base required")
   return [...sudoPrefix(opts.wrapperPath), "--bundle-out", opts.base, "--worktree", opts.worktree]
 }
 export const buildPruneWorktreeCommand = (opts: { readonly worktree: string; readonly wrapperPath?: string }): Array<string> => {
@@ -106,8 +102,7 @@ export function checkHostLoadHeadroom(maxLoad?: number, loadavg?: readonly [numb
 }
 
 export async function checkHostIsolation(opts?: { shyamHome?: string; builderHome?: string; wrapperPath?: string; sudoersPath?: string }): Promise<HostIsolationStatus> {
-  const shyamHome = opts?.shyamHome ?? os.homedir(), builderHome = opts?.builderHome ?? DEFAULT_BUILDER_HOME
-  const wp = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH, sp = opts?.sudoersPath ?? "/etc/sudoers.d/agent-builder"
+  const shyamHome = opts?.shyamHome ?? os.homedir(), builderHome = opts?.builderHome ?? DEFAULT_BUILDER_HOME, wp = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH, sp = opts?.sudoersPath ?? "/etc/sudoers.d/agent-builder"
   const idRes = await execCmd(["/usr/bin/id", "-u", "agent-builder"]), userExists = idRes.code === 0 && Number.parseInt(idRes.stdout.trim(), 10) > 0
   let nonAdmin = false
   if (userExists) {
@@ -117,20 +112,20 @@ export async function checkHostIsolation(opts?: { shyamHome?: string; builderHom
   }
   const d700 = (dp: string) => { try { const st = statSync(dp); return st.isDirectory() ? { path: dp, mode: (st.mode & 0o777).toString(8).padStart(3, "0"), ok: (st.mode & 0o777) === 0o700 } : { path: dp, mode: null, ok: false } } catch { return { path: dp, mode: null, ok: false } } }
   const dirsLocked700 = [...SHYAM_LOCKED.map((r) => d700(path.join(shyamHome, r))), ...BUILDER_LOCKED.map((r) => d700(path.join(builderHome, r)))]
-  const wrapperInstalled = (() => { try { const st = statSync(wp); return st.isFile() && (st.mode & 0o111) !== 0 } catch { return false } })()
-  const sudoersInstalled = existsSync(sp)
+  const wrapperInstalled = (() => { try { const st = statSync(wp); return st.isFile() && (st.mode & 0o111) !== 0 } catch { return false } })(), sudoersInstalled = existsSync(sp)
   return { ready: userExists && nonAdmin && dirsLocked700.every((d) => d.ok) && wrapperInstalled && sudoersInstalled, userExists, nonAdmin, dirsLocked700, wrapperInstalled, sudoersInstalled }
 }
 
 const wrapProbe = (cmd: ReadonlyArray<string>, wp: string) => buildIsolatedCommand({ worktree: PROBE_WT, scratch: PROBE_SC, mkdirWorktree: true, wrapperPath: wp, cmd })
+const readJsonRec = (filePath: string): UnknownRecord | null => { try { const v: unknown = JSON.parse(readFileSync(filePath, "utf8")); return isRecord(v) ? v : null } catch { return null } }
 
 export async function runIsolationProbes(opts?: { wrapperPath?: string; skipWrapperProbes?: boolean }): Promise<IsolationProbeReport> {
   const wp = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH
   if (opts?.skipWrapperProbes || !existsSync("/usr/bin/sandbox-exec") || !existsSync(wp)) return { status: "SKIP", vacuous: 0, probes: [] }
   const pre = await execCmd(wrapProbe(["/usr/bin/true"], wp), { cwd: "/" })
   if (pre.code !== 0) return pre.stderr.toLowerCase().includes("a password is required") || pre.stderr.toLowerCase().includes("not allowed to execute") ? { status: "SKIP", vacuous: 0, probes: [] } : { status: "FAIL", vacuous: 0, probes: [] }
-  const paired = async (name: string, cmd: ReadonlyArray<string>, fn: (un: Awaited<ReturnType<typeof execCmd>>, sb: Awaited<ReturnType<typeof execCmd>>) => ProbeResult) =>
-    fn(...await Promise.all([execCmd(cmd), execCmd(wrapProbe(cmd, wp), { cwd: "/" })]))
+  const paired = async (cmd: ReadonlyArray<string>, fn: (un: Awaited<ReturnType<typeof execCmd>>, sb: Awaited<ReturnType<typeof execCmd>>) => ProbeResult, stdin?: string) =>
+    fn(...await Promise.all([execCmd(cmd, { stdin }), execCmd(wrapProbe(cmd, wp), { cwd: "/", stdin })]))
   try {
     const probes = await Promise.all([
       execCmd(wrapProbe(["/bin/sh", "-c", 'set -e; printf ok > "$1"; cat "$1"', "_", `${PROBE_WT}/canary.txt`], wp), { cwd: "/" }).then((r): ProbeResult => ({ name: "worktree_write_allow", status: r.code === 0 && r.stdout === "ok" ? "PASS" : "FAIL", detail: `rc=${r.code}` })),
@@ -138,11 +133,10 @@ export async function runIsolationProbes(opts?: { wrapperPath?: string; skipWrap
         const tag = `${process.pid}-${Date.now()}-${randomBytes(3).toString("hex")}`, unF = `/tmp/coord-probe-${tag}-un.txt`, sbF = `/tmp/coord-probe-${tag}-sb.txt`
         try {
           const un = await execCmd(["/bin/sh", "-c", 'printf ok > "$1"', "_", unF]); if (un.code !== 0 || !existsSync(unF)) return { name: "outside_write_deny", status: "VACUOUS", detail: `un_rc=${un.code}` }
-          const sb = await execCmd(wrapProbe(["/bin/sh", "-c", 'printf ok > "$1"', "_", sbF], wp), { cwd: "/" })
-          return { name: "outside_write_deny", status: sb.code !== 0 && !existsSync(sbF) ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` }
+          const sb = await execCmd(wrapProbe(["/bin/sh", "-c", 'printf ok > "$1"', "_", sbF], wp), { cwd: "/" }); return { name: "outside_write_deny", status: sb.code !== 0 && !existsSync(sbF) ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` }
         } finally { rmSync(unF, { force: true }); rmSync(sbF, { force: true }) }
       })(),
-      paired("secret_canary_read_deny", ["/bin/sh", "-c", 'ls -1 "$1" >/dev/null && echo CANARY_READ_OK', "_", existsSync(path.join(os.homedir(), ".ssh")) ? path.join(os.homedir(), ".ssh") : os.homedir()], (un, sb) =>
+      paired(["/bin/sh", "-c", 'ls -1 "$1" >/dev/null && echo CANARY_READ_OK', "_", existsSync(path.join(os.homedir(), ".ssh")) ? path.join(os.homedir(), ".ssh") : os.homedir()], (un, sb) =>
         un.code !== 0 || !un.stdout.includes("CANARY_READ_OK") ? { name: "secret_canary_read_deny", status: "VACUOUS", detail: `un_rc=${un.code}` } : { name: "secret_canary_read_deny", status: sb.code !== 0 && !sb.stdout.includes("CANARY_READ_OK") ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` }),
       (async (): Promise<ProbeResult> => {
         const tmpBin = mkdtempSync(path.join(os.tmpdir(), "coord-probe-exec-"))
@@ -157,24 +151,19 @@ export async function runIsolationProbes(opts?: { wrapperPath?: string; skipWrap
         const srv = net.createServer((s) => s.end()); await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(0, "127.0.0.1", () => res()) })
         try {
           const addr = srv.address(); if (!addr || typeof addr === "string") return { name: "localhost_egress_deny", status: "VACUOUS", detail: "no port" }
-          return await paired("localhost_egress_deny", ["/usr/bin/python3", "-I", "-c", "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=2); s.close(); print('CONNECTED')", String(addr.port)], (un, sb) =>
+          return await paired(["/usr/bin/python3", "-I", "-c", "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=2); s.close(); print('CONNECTED')", String(addr.port)], (un, sb) =>
             un.code !== 0 || !un.stdout.includes("CONNECTED") ? { name: "localhost_egress_deny", status: "VACUOUS", detail: `un_rc=${un.code}` } : { name: "localhost_egress_deny", status: sb.code !== 0 && !sb.stdout.includes("CONNECTED") ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` })
         } finally { await new Promise<void>((res) => srv.close(() => res())) }
       })(),
       (() => {
-        const targets = ["10.255.255.1:80", "192.168.0.1:80", "100.64.0.1:8080"]
-        const py = "import errno,socket,sys; bad=0\nfor spec in sys.argv[1:]:\n h,p=spec.split(':'); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n try: s.sendto(b'x',(h,int(p))); print(f'{spec}=SENT')\n except OSError as e: print(f'{spec}=EPERM' if e.errno==errno.EPERM else f'{spec}=ERR_{e.errno}'); bad=1\n finally: s.close()\nsys.exit(bad)"
-        return paired("lan_tailscale_egress_deny", ["/usr/bin/python3", "-I", "-c", py, ...targets], (un, sb) =>
+        const targets = ["10.255.255.1:80", "192.168.0.1:80", "100.64.0.1:8080"], py = "import errno,socket,sys; bad=0\nfor spec in sys.argv[1:]:\n h,p=spec.split(':'); s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n try: s.sendto(b'x',(h,int(p))); print(f'{spec}=SENT')\n except OSError as e: print(f'{spec}=EPERM' if e.errno==errno.EPERM else f'{spec}=ERR_{e.errno}'); bad=1\n finally: s.close()\nsys.exit(bad)"
+        return paired(["/usr/bin/python3", "-I", "-c", py, ...targets], (un, sb) =>
           targets.some((t) => un.code !== 0 || !un.stdout.includes(`${t}=SENT`)) ? { name: "lan_tailscale_egress_deny", status: "VACUOUS", detail: `un_rc=${un.code}` } : { name: "lan_tailscale_egress_deny", status: sb.code !== 0 && targets.every((t) => sb.stdout.includes(`${t}=EPERM`)) ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` })
       })(),
-      (async (): Promise<ProbeResult> => {
-        const pl = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n', [un, sb] = await Promise.all([execCmd(["/bin/cat"], { stdin: pl }), execCmd(wrapProbe(["/bin/cat"], wp), { cwd: "/", stdin: pl })])
-        return un.code !== 0 || un.stdout !== pl ? { name: "stdin_passthrough_fd3", status: "VACUOUS", detail: `un_rc=${un.code}` } : { name: "stdin_passthrough_fd3", status: sb.code === 0 && sb.stdout === pl ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` }
-      })(),
+      (() => { const pl = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n'; return paired(["/bin/cat"], (un, sb) => un.code !== 0 || un.stdout !== pl ? { name: "stdin_passthrough_fd3", status: "VACUOUS", detail: `un_rc=${un.code}` } : { name: "stdin_passthrough_fd3", status: sb.code === 0 && sb.stdout === pl ? "PASS" : "FAIL", detail: `sb_rc=${sb.code}` }, pl) })(),
       (async (): Promise<ProbeResult> => {
         const val = "canary-secret-value"; if (Object.keys(stripSecretEnv({ PATH: "/usr/bin:/bin", OPENAI_API_KEY: val, GITHUB_TOKEN: val, UNSET: undefined })).join(",") !== "PATH") return { name: "env_secret_strip", status: "FAIL", detail: "stripSecretEnv mismatch" }
-        const sb = await execCmd(wrapProbe(["/usr/bin/env"], wp), { cwd: "/", env: { ...process.env, OPENAI_API_KEY: val, ANTHROPIC_API_KEY: val, GITHUB_TOKEN: val } })
-        const leaked = sb.stdout.includes(val) || sb.stdout.includes("OPENAI_API_KEY=") || sb.stdout.includes("ANTHROPIC_API_KEY=")
+        const sb = await execCmd(wrapProbe(["/usr/bin/env"], wp), { cwd: "/", env: { ...process.env, OPENAI_API_KEY: val, ANTHROPIC_API_KEY: val, GITHUB_TOKEN: val } }), leaked = sb.stdout.includes(val) || sb.stdout.includes("OPENAI_API_KEY=") || sb.stdout.includes("ANTHROPIC_API_KEY=")
         return { name: "env_secret_strip", status: sb.code === 0 && !leaked ? "PASS" : "FAIL", detail: `rc=${sb.code} leaked=${leaked}` }
       })()
     ])
@@ -188,13 +177,45 @@ export function resolveRepoCheckout(repo: string, explicitCheckout?: string | nu
   return resolved
 }
 
-const sanitizeBranch = (raw: string, fb: string) => { const c = raw.trim().replace(/^refs\/heads\//, ""); return c && !c.startsWith("-") && !c.startsWith("/") && !c.endsWith("/") && !c.includes("..") && !c.includes("//") && SAFE_BRANCH_RE.test(c) ? c : fb }
+const isSafeBranch = (raw: string): boolean => {
+  const c = raw.replace(/^refs\/heads\//, "")
+  return Boolean(c) && !c.startsWith("-") && !c.startsWith("/") && !c.endsWith("/") && !c.includes("..") && !c.includes("//") && !c.endsWith(".lock") && !c.includes("@{") && SAFE_BRANCH_RE.test(c)
+}
+const sanitizeBranch = (raw: string, fb: string) => { const c = raw.trim().replace(/^refs\/heads\//, ""); return isSafeBranch(c) ? c : fb }
 export const isGateJob = (kind?: string | null, tt?: string | null) => ["gate", "review", "prereview", "vote"].includes((sOpt(kind) ?? "").toLowerCase()) || (sOpt(tt) ?? "").toLowerCase() === "review"
 const isWakeEvent = (ev: CoordEvent) => ev.event === "run_ended" || ev.event === "gate_verdict"
-const buildSnapshotCommitPayload = (treeSha: string, baseSha: string): Uint8Array =>
-  new TextEncoder().encode(`tree ${treeSha}\nauthor coord <coord@local> 0 +0000\ncommitter coord <coord@local> 0 +0000\n\ncoord base ${baseSha}\n`)
+const terminatePid = async (pid: number, killPid?: (pid: number) => Promise<void>) => { if (killPid) await killPid(pid).catch(() => {}); else try { process.kill(pid, "SIGTERM") } catch {} }
 const defRun = async (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => { const r = await execCmd(argv, { cwd: opts?.cwd, stdin: opts?.stdinBytes }); return { rc: r.code, stdout: r.stdout, stderr: r.stderr } }
 const defRunBytes = async (argv: ReadonlyArray<string>, opts?: { readonly cwd?: string; readonly stdinBytes?: Uint8Array }) => { const r = await execCmdBytes(argv, { cwd: opts?.cwd, stdin: opts?.stdinBytes }); return { rc: r.code, stdout: r.stdout, stderr: r.stderr } }
+type RunCmdFn = NonNullable<AcpDeliveryDeps["runCmd"]>
+const resolveStartSha = async (runCmd: RunCmdFn, cwd: string, cands: ReadonlyArray<string>): Promise<string | null> => {
+  for (const ref of cands) { const r = await runCmd(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); if (r.rc === 0 && r.stdout.trim()) return r.stdout.trim() }
+  return null
+}
+const createSnapshotCommit = async (runCmd: RunCmdFn, cwd: string, baseSha: string): Promise<{ ok: boolean; sha: string | null }> => {
+  const treeSha = (await runCmd(["git", "-C", cwd, "rev-parse", "--verify", "--quiet", `${baseSha}^{tree}`])).stdout.trim()
+  if (!HEAD_RE.test(treeSha)) return { ok: false, sha: null }
+  const snap = await runCmd(["git", "-C", cwd, "hash-object", "-t", "commit", "-w", "--stdin"], { stdinBytes: new TextEncoder().encode(`tree ${treeSha}\nauthor coord <coord@local> 0 +0000\ncommitter coord <coord@local> 0 +0000\n\ncoord base ${baseSha}\n`) })
+  return snap.rc === 0 ? { ok: true, sha: HEAD_RE.test(snap.stdout.trim()) ? snap.stdout.trim() : null } : { ok: false, sha: null }
+}
+
+export function parseBuilderReply(raw: string | null | undefined): BuilderReply {
+  const text = typeof raw === "string" ? raw.trim() : ""
+  if (!text) return { kind: "unparseable" }
+  const lines = splitLines(text).map((l) => l.trim()).filter(Boolean)
+  const last = (lines[lines.length - 1] ?? "").replace(/`[^`]*`/g, "")
+  const reason = /BLOCKED_ENV:[ \t]*(.+)$/i.exec(last)?.[1]?.trim()
+  return reason ? { kind: "blocked", reason } : { kind: "done", text }
+}
+
+export async function runHostBlindGate(opts: {
+  readonly prompt: string; readonly model?: string | null; readonly timeoutMs?: number; readonly exec?: typeof execCmd
+}): Promise<{ readonly ok: boolean; readonly reply: string; readonly reviewerModel: string; readonly thread: string; readonly error?: string }> {
+  const model = sOpt(opts.model) ?? "opus", thread = `host-gate-${sha256Hex(opts.prompt).slice(0, 12)}`
+  const res = await (opts.exec ?? execCmd)(["claude", "-p", "--model", model, "--tools", ""], { stdin: opts.prompt, timeoutMs: opts.timeoutMs ?? 180_000 })
+  const reply = res.stdout.trim()
+  return { ok: res.code === 0 && reply.length > 0, reply, reviewerModel: model, thread, ...(res.code !== 0 ? { error: res.stderr.trim() || `exit ${res.code}` } : {}) }
+}
 
 export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): Promise<PreparedAcpWorktree> {
   const repo = sOpt(job.repo); if (!repo) throw new Error("ACP job requires repo")
@@ -205,13 +226,7 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
   const baseBranch = sanitizeBranch((sOpt(job.base) ?? "main").replace(/^origin\//, ""), "main"), targetBranch = sanitizeBranch(sOpt(job.branch) ?? (job.pr && job.pr > 0 ? `acp/pr-${job.pr}` : `acp/${slug}`), `acp/${slug}`)
   if (isGate) {
     const explicitHead = sOpt(job.head)
-    let startSha: string | null = explicitHead && HEAD_RE.test(explicitHead) ? explicitHead : null
-    if (!startSha) {
-      for (const ref of [...(explicitHead ? [explicitHead] : []), `origin/${targetBranch}`, `origin/${baseBranch}`, baseBranch, "HEAD"]) {
-        const r = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`])
-        if (r.rc === 0 && r.stdout.trim()) { startSha = r.stdout.trim(); break }
-      }
-    }
+    const startSha = (explicitHead && HEAD_RE.test(explicitHead) ? explicitHead : null) ?? await resolveStartSha(runCmd, checkout, [...(explicitHead ? [explicitHead] : []), `origin/${targetBranch}`, `origin/${baseBranch}`, baseBranch, "HEAD"])
     if (!startSha) throw new Error(`Unable to resolve base commit for ${repo}`)
     const promptSuffix = job.brief.includes("VERDICT:") ? "\n\nSandbox: read-only checkout." : `\n\nSandbox gate: read-only checkout. Emit CHECK: PASS|FAIL ${startSha}, a \`\`\`json verdict/findings block, and final line VERDICT: PASS or VERDICT: FAIL.`
     return { worktree, checkout, baseSha: startSha, baseBranch, targetBranch, isGate: true, promptSuffix }
@@ -222,21 +237,13 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
     if (kind === "fix" && job.pr && job.pr > 0) await runCmd(["git", "-C", checkout, "fetch", "origin", `pull/${job.pr}/head`])
   }
   const cands = kind === "fix" ? [...(sOpt(job.head) ? [sOpt(job.head)!] : []), ...(job.pr ? ["FETCH_HEAD"] : []), ...(hasOrigin ? [`origin/${targetBranch}`, `origin/${baseBranch}`] : []), baseBranch, "HEAD"] : [...(hasOrigin ? [`origin/${baseBranch}`] : []), baseBranch, "HEAD"]
-  let startSha: string | null = null
-  for (const ref of cands) { const r = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`]); if (r.rc === 0) { startSha = r.stdout.trim(); break } }
-  if (!startSha) throw new Error(`Unable to resolve base commit for ${repo}`)
+  const startSha = await resolveStartSha(runCmd, checkout, cands); if (!startSha) throw new Error(`Unable to resolve base commit for ${repo}`)
   const nonce = randomBytes(6).toString("hex"), ephBranch = `coord-in-${nonce}`, ephRef = `refs/heads/${ephBranch}`, bundlePath = path.join(tmpDir, `coord-in-${nonce}.bundle`)
   const cp = sOpt(job.checkpointBundlePath) ? path.resolve(expandHome(sOpt(job.checkpointBundlePath)!, home)) : null
   let bundleBaseSha = startSha
-  if (cp) { if ((await runCmd(["git", "-C", checkout, "fetch", cp, `HEAD:${ephRef}`])).rc !== 0) throw new Error("Checkpoint fetch failed") }
-  else {
-    const treeRes = await runCmd(["git", "-C", checkout, "rev-parse", "--verify", "--quiet", `${startSha}^{tree}`])
-    const treeSha = treeRes.rc === 0 ? treeRes.stdout.trim() : ""
-    if (!HEAD_RE.test(treeSha)) throw new Error(`Unable to resolve tree for ${startSha}`)
-    const snapRes = await runCmd(["git", "-C", checkout, "hash-object", "-t", "commit", "-w", "--stdin"], { stdinBytes: buildSnapshotCommitPayload(treeSha, startSha) })
-    if (snapRes.rc !== 0) throw new Error(`Snapshot commit creation failed: ${snapRes.stderr.trim() || snapRes.rc}`)
-    const snapSha = snapRes.stdout.trim()
-    if (HEAD_RE.test(snapSha)) bundleBaseSha = snapSha
+  if (cp) { if ((await runCmd(["git", "-C", checkout, "fetch", cp, `HEAD:${ephRef}`])).rc !== 0) throw new Error("Checkpoint fetch failed") } else {
+    const snap = await createSnapshotCommit(runCmd, checkout, startSha); if (!snap.ok) throw new Error(`Snapshot commit creation failed for ${startSha}`)
+    if (snap.sha) bundleBaseSha = snap.sha
     if ((await runCmd(["git", "-C", checkout, "update-ref", ephRef, bundleBaseSha])).rc !== 0) throw new Error("update-ref failed")
   }
   try {
@@ -244,8 +251,7 @@ export async function prepareAcpWorktree(job: AcpJob, deps?: AcpDeliveryDeps): P
     const i = await runCmd(buildBundleInCommand({ worktree, branch: ephBranch, wrapperPath: wp }), { cwd: "/", stdinBytes: await readFile(bundlePath) })
     if (i.rc !== 0) throw new Error(`bundle-in failed (${i.rc}): ${i.stderr.trim() || i.stdout.trim()}`)
   } finally { await runCmd(["git", "-C", checkout, "update-ref", "-d", ephRef]).catch(() => {}); await rm(bundlePath, { force: true }).catch(() => {}) }
-  const promptSuffix = job.brief.includes("Do not call gh") ? "" : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do not push or run gh."
-  return { worktree, checkout, baseSha: startSha, bundleBaseSha, baseBranch, targetBranch, isGate: false, promptSuffix }
+  return { worktree, checkout, baseSha: startSha, bundleBaseSha, baseBranch, targetBranch, isGate: false, promptSuffix: job.brief.includes("Do not call gh") ? "" : "\n\nSandbox delivery: commit changes locally with a clean working tree. Do not push or run gh." }
 }
 
 const mkEv = (meta: AcpDeliveryMeta, event: string, data: UnknownRecord, over?: { readonly head?: string | null; readonly kind?: string | null }): CoordEvent => ({
@@ -255,54 +261,33 @@ const mkEv = (meta: AcpDeliveryMeta, event: string, data: UnknownRecord, over?: 
 export async function deliverAcpWorktree(meta: AcpDeliveryMeta, endedEvent: CoordEvent, deps?: AcpDeliveryDeps): Promise<{ readonly event: CoordEvent; readonly extraEvents: Array<CoordEvent> }> {
   const data = isRecord(endedEvent.data) ? endedEvent.data : {}, outcome = typeof data.outcome === "string" ? data.outcome : ""
   if (outcome !== "finished" && outcome !== "completed") return { event: endedEvent, extraEvents: [] }
+  const fail = (reason: string) => ({ event: { ...endedEvent, data: { ...data, outcome: "failed", reason } }, extraEvents: [] })
   if (meta.isGate) {
-    const head = meta.head ?? meta.baseSha, finalText = typeof data.final === "string" ? data.final : ""
-    const parsed = parseGateReply(finalText, head, { uiVisual: meta.uiVisual })
-    const payload: UnknownRecord = parsed === null
-      ? { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }
-      : { verdict: parsed === "CONFLICT" ? "SPLIT" : parsed, reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }
+    const head = meta.head ?? meta.baseSha, finalText = typeof data.final === "string" ? data.final : "", parsed = parseGateReply(finalText, head, { uiVisual: meta.uiVisual })
+    const payload: UnknownRecord = parsed === null ? { verdict: "FAIL", reason: "missing_or_conflicting_verdict", reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model } : { verdict: parsed === "CONFLICT" ? "SPLIT" : parsed, reply: finalText, base: meta.baseBranch, runner: meta.runner, reviewerModel: meta.model }
     return { event: endedEvent, extraEvents: [mkEv(meta, "gate_verdict", payload, { head, kind: "gate" })] }
   }
   const runCmd = deps?.runCmd ?? defRun, runCmdBytes = deps?.runCmdBytes ?? defRunBytes, tmpDir = deps?.tmpDir ?? os.tmpdir(), wp = deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH
   const bundleBase = meta.bundleBaseSha ?? meta.baseSha, isShallowSnap = Boolean(meta.bundleBaseSha && meta.bundleBaseSha !== meta.baseSha)
+  if (!isSafeBranch(meta.targetBranch)) return fail("delivery_rejected")
   const outRes = await runCmdBytes(buildBundleOutCommand({ worktree: meta.worktree, base: bundleBase, wrapperPath: wp }), { cwd: "/" })
   if (outRes.rc !== 0 || outRes.stdout.byteLength === 0) {
-    const finalText = typeof data.final === "string" ? data.final : ""
-    const blockedMatch = /^[ \t]*BLOCKED_ENV:[ \t]*(.+)$/m.exec(finalText)
-    if (blockedMatch) {
-      const blockerText = blockedMatch[1]!.trim()
-      return {
-        event: { ...endedEvent, data: { ...data, outcome: "blocked_env", reason: "blocked_env", detail: blockerText } },
-        extraEvents: [mkEv(meta, "decision_opened", { reason: "blocked_env", detail: blockerText }, { kind: "needs_you" })],
-      }
-    }
-    return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "no_commits_produced" } }, extraEvents: [] }
+    const reply = parseBuilderReply(typeof data.final === "string" ? data.final : "")
+    if (reply.kind === "blocked") return { event: { ...endedEvent, data: { ...data, outcome: "blocked_env", reason: "blocked_env", detail: reply.reason } }, extraEvents: [mkEv(meta, "decision_opened", { reason: "blocked_env", detail: reply.reason }, { kind: "needs_you" })] }
+    return fail("no_commits_produced")
   }
   const nonce = randomBytes(6).toString("hex"), bundlePath = path.join(tmpDir, `coord-out-${nonce}.bundle`), stagingDir = path.join(tmpDir, `coord-stage-${nonce}`), outBranch = `coord-out-${nonce}`
   await writeFile(bundlePath, outRes.stdout); await mkdir(stagingDir, { recursive: true })
-  if ((await runCmd(["git", "-C", meta.checkout, "worktree", "add", "--detach", stagingDir, meta.baseSha])).rc !== 0) {
-    await rm(bundlePath, { force: true }).catch(() => {}); await rm(stagingDir, { recursive: true, force: true }).catch(() => {})
-    return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "staging_worktree_failed" } }, extraEvents: [] }
-  }
+  if ((await runCmd(["git", "-C", meta.checkout, "worktree", "add", "--detach", stagingDir, meta.baseSha])).rc !== 0) { await rm(bundlePath, { force: true }).catch(() => {}); await rm(stagingDir, { recursive: true, force: true }).catch(() => {}); return fail("staging_worktree_failed") }
   try {
-    if (isShallowSnap && (await runCmd(["git", "-C", stagingDir, "cat-file", "-e", `${bundleBase}^{commit}`])).rc !== 0) {
-      const treeRes = await runCmd(["git", "-C", stagingDir, "rev-parse", "--verify", "--quiet", `${meta.baseSha}^{tree}`])
-      const treeSha = treeRes.rc === 0 ? treeRes.stdout.trim() : ""
-      if (!HEAD_RE.test(treeSha)) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
-      const snapRes = await runCmd(["git", "-C", stagingDir, "hash-object", "-t", "commit", "-w", "--stdin"], { stdinBytes: buildSnapshotCommitPayload(treeSha, meta.baseSha) })
-      if (snapRes.rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
-    }
+    if (isShallowSnap && (await runCmd(["git", "-C", stagingDir, "cat-file", "-e", `${bundleBase}^{commit}`])).rc !== 0 && !(await createSnapshotCommit(runCmd, stagingDir, meta.baseSha)).ok) return fail("bundle_checkout_failed")
     const f = await runCmd(["git", "-C", stagingDir, "fetch", bundlePath, `HEAD:refs/heads/${outBranch}`])
-    const co = f.rc !== 0
-      ? f
-      : isShallowSnap
-        ? await runCmd(["git", "-C", stagingDir, "-c", "user.name=coord", "-c", "user.email=coord@local", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "rebase", "--rebase-merges", "--onto", meta.baseSha, bundleBase, outBranch])
-        : await runCmd(["git", "-C", stagingDir, "checkout", outBranch])
-    if (co.rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "bundle_checkout_failed" } }, extraEvents: [] }
-    const [headRes, stRes, diffRes] = await Promise.all([runCmd(["git", "-C", stagingDir, "rev-parse", "HEAD"]), runCmd(["git", "-C", stagingDir, "status", "--porcelain"]), runCmd(["git", "-C", stagingDir, "diff", "--name-only", `${meta.baseSha}..HEAD`])])
-    const newHead = headRes.stdout.trim()
-    if (!HEAD_RE.test(newHead) || stRes.stdout.trim().length > 0 || splitLines(diffRes.stdout).some((p) => FORBIDDEN_CI_RE.test(p.trim()))) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "delivery_rejected" } }, extraEvents: [] }
-    if ((await runCmd(["git", "-C", stagingDir, "push", "-u", "origin", `HEAD:refs/heads/${meta.targetBranch}`])).rc !== 0) return { event: { ...endedEvent, data: { ...data, outcome: "failed", reason: "push_failed" } }, extraEvents: [] }
+    const co = f.rc !== 0 ? f : await runCmd(isShallowSnap ? ["git", "-C", stagingDir, "-c", "user.name=coord", "-c", "user.email=coord@local", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "rebase", "--rebase-merges", "--onto", meta.baseSha, bundleBase, outBranch] : ["git", "-C", stagingDir, "checkout", outBranch])
+    if (co.rc !== 0) return fail("bundle_checkout_failed")
+    const [headRes, stRes, diffRes] = await Promise.all([runCmd(["git", "-C", stagingDir, "rev-parse", "HEAD"]), runCmd(["git", "-C", stagingDir, "status", "--porcelain"]), runCmd(["git", "-C", stagingDir, "-c", "core.quotePath=false", "diff", "--raw", "--no-renames", `${meta.baseSha}..HEAD`])])
+    const newHead = headRes.stdout.trim(), badChange = splitLines(diffRes.stdout).some((l) => { const t = l.indexOf("\t"); return t === -1 ? FORBIDDEN_CI_RE.test(l.trim()) : (l.slice(0, t).split(" ")[1] ?? "") === "120000" || FORBIDDEN_CI_RE.test(l.slice(t + 1).trim()) })
+    if (!HEAD_RE.test(newHead) || stRes.stdout.trim().length > 0 || badChange) return fail("delivery_rejected")
+    if ((await runCmd(["git", "-C", stagingDir, "push", "-u", "origin", `HEAD:refs/heads/${meta.targetBranch}`])).rc !== 0) return fail("push_failed")
     return { event: { ...endedEvent, head: newHead, model: meta.model, data: { ...data, head: newHead, branch: meta.targetBranch, base: meta.baseBranch, checkout: meta.checkout, runner: meta.runner, model: meta.model } }, extraEvents: [] }
   } finally { await runCmd(["git", "-C", meta.checkout, "worktree", "remove", "--force", stagingDir]).catch(() => {}); await rm(stagingDir, { recursive: true, force: true }).catch(() => {}); await runCmd(["git", "-C", meta.checkout, "branch", "-D", outBranch]).catch(() => {}); await rm(bundlePath, { force: true }).catch(() => {}) }
 }
@@ -311,12 +296,19 @@ export async function cleanupAcpWorktree(worktree: string, deps?: AcpDeliveryDep
   try { return (await (deps?.runCmd ?? defRun)(buildPruneWorktreeCommand({ worktree: validateWorktreePath(worktree, deps?.worktreesRoot ?? DEFAULT_WORKTREE_ROOT), wrapperPath: deps?.wrapperPath ?? DEFAULT_WRAPPER_PATH }), { cwd: "/" })).rc === 0 } catch { return false }
 }
 
+const strArr = (v: unknown): ReadonlyArray<string> | undefined => Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined
+const parseRunnerSpec = (v: UnknownRecord): AcpRunnerSpec => {
+  const args = strArr(v.args), env = isRecord(v.env) ? Object.fromEntries(Object.entries(v.env).filter((kv): kv is [string, string] => typeof kv[1] === "string")) : undefined
+  const mode = sOpt(v.mode) ?? undefined, default_model = sOpt(v.default_model) ?? undefined, auth = sOpt(v.auth) ?? undefined
+  return { command: typeof v.command === "string" ? v.command : strArr(v.command) ?? [], ...(args ? { args } : {}), ...(env ? { env } : {}), ...(mode ? { mode } : {}), ...(default_model ? { default_model } : {}), ...(auth ? { auth } : {}), ...(typeof v.enabled === "boolean" ? { enabled: v.enabled } : {}), ...(isRecord(v.manifest) ? { manifest: v.manifest } : {}) }
+}
+
 export function loadAcpRegistry(registryOverride?: Readonly<Record<string, AcpRunnerSpec>>, configPath?: string): Record<string, AcpRunnerSpec> {
   const cfgPath = configPath ? expandHome(configPath) : DEFAULT_ACP_CONFIG_PATH, merged: Record<string, AcpRunnerSpec> = {}
   if (configPath || existsSync(cfgPath)) {
-    const parsed = JSON.parse(readFileSync(cfgPath, "utf8")) as unknown, raw = isRecord(parsed) && isRecord(parsed.runners) ? parsed.runners : parsed
+    const parsed: unknown = JSON.parse(readFileSync(cfgPath, "utf8")), raw = isRecord(parsed) && isRecord(parsed.runners) ? parsed.runners : parsed
     if (!isRecord(raw)) throw new Error("Invalid ACP runner config")
-    for (const [k, v] of Object.entries(raw)) if (isRecord(v)) merged[k] = v as unknown as AcpRunnerSpec
+    for (const [k, v] of Object.entries(raw)) if (isRecord(v)) merged[k] = parseRunnerSpec(v)
   }
   if (registryOverride) for (const [k, v] of Object.entries(registryOverride)) merged[k] = { ...v }
   return merged
@@ -325,14 +317,11 @@ export function loadAcpRegistry(registryOverride?: Readonly<Record<string, AcpRu
 export function makeAcpAdapter(opts?: { readonly stateDir?: string; readonly inboxDir?: string; readonly statePath?: string; readonly runnerName?: string }) {
   const stateDir = expandHome(opts?.stateDir ?? DEFAULT_STATE_DIR), inboxDir = expandHome(opts?.inboxDir ?? path.join(stateDir, "acp-inbox")), statePath = expandHome(opts?.statePath ?? path.join(stateDir, "acp-supervisor.json"))
   const readMap = (): Record<string, AcpSessionStatus> => {
-    const out: Record<string, AcpSessionStatus> = {}
-    try {
-      const p = JSON.parse(readFileSync(statePath, "utf8")) as unknown
-      if (isRecord(p) && isRecord(p.sessions)) for (const [sid, r] of Object.entries(p.sessions)) if (isRecord(r)) {
-        const pid = typeof r.pid === "number" ? r.pid : 0, live = pid > 1 ? isPidAlive(pid) : true
-        out[sid] = { sessionId: sid, status: live ? "running" : "dead", active: live, settled: false, title: sOpt(r.title) ?? "", updatedAt: typeof r.started_at === "number" ? r.started_at : 0, runner: sOpt(r.runner) ?? opts?.runnerName ?? "acp", outcome: null, head: sOpt(r.head), final: null, isLive: live }
-      }
-    } catch {}
+    const out: Record<string, AcpSessionStatus> = {}, p = readJsonRec(statePath)
+    if (p && isRecord(p.sessions)) for (const [sid, r] of Object.entries(p.sessions)) if (isRecord(r)) {
+      const pid = typeof r.pid === "number" ? r.pid : 0, live = pid > 1 ? isPidAlive(pid) : true
+      out[sid] = { sessionId: sid, status: live ? "running" : "dead", active: live, settled: false, title: sOpt(r.title) ?? "", updatedAt: typeof r.started_at === "number" ? r.started_at : 0, runner: sOpt(r.runner) ?? opts?.runnerName ?? "acp", outcome: null, head: sOpt(r.head), final: null, isLive: live }
+    }
     return out
   }
   return {
@@ -345,13 +334,19 @@ export function makeAcpAdapter(opts?: { readonly stateDir?: string; readonly inb
   }
 }
 
-type AcpProc = Bun.Subprocess<"pipe", "pipe", "pipe">
+const readStream = async (stream: ReadableStream<Uint8Array>, onChunk: (chunk: string) => void) => {
+  const reader = stream.getReader(), dec = new TextDecoder()
+  try { while (true) { const { value, done } = await reader.read(); if (done) break; onChunk(dec.decode(value, { stream: true })) } onChunk(dec.decode()) }
+  catch {} finally { try { reader.releaseLock() } catch {} }
+}
 class AcpClient {
   sid = "pending"; agentSid = "pending"; settled = false; updatedAt = Date.now()
   private seq = 0; private promptId: number | null = null; private promptTimer: ReturnType<typeof setTimeout> | null = null; private readonly chunks: Array<string> = []
   private readonly pending = new Map<number, { resolve: (m: UnknownRecord) => void; reject: (e: Error) => void }>()
   private stderrTail = ""; private readonly stderrDone: Promise<void>
-  constructor(readonly runner: string, readonly proc: AcpProc, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>, readonly model: string | null = null, private readonly runTimeoutMs: number = 900_000) { this.stderrDone = this.readStderr(); void this.readLoop() }
+  constructor(readonly runner: string, readonly proc: Bun.Subprocess<"pipe", "pipe", "pipe">, readonly job: AcpJob, private readonly logDir: string, private readonly onEnd: (ev: CoordEvent) => void, private readonly killPid?: (pid: number) => Promise<void>, readonly model: string | null = null, private readonly runTimeoutMs: number = 900_000) {
+    this.stderrDone = readStream(this.proc.stderr, (c) => { if (c) { const n = this.stderrTail + c; this.stderrTail = n.length > 4096 ? n.slice(-4096) : n } }); void this.readLoop()
+  }
   write(p: UnknownRecord) { if (this.proc.exitCode !== null) throw new Error("stdin closed"); this.proc.stdin.write(`${JSON.stringify(p)}\n`); this.proc.stdin.flush() }
   rpc(method: string, params: UnknownRecord, timeoutMs: number): Promise<UnknownRecord> {
     const id = ++this.seq
@@ -362,34 +357,26 @@ class AcpClient {
     })
   }
   sendPrompt(text: string, runTimeoutMs = this.runTimeoutMs) {
-    if (this.promptTimer) { clearTimeout(this.promptTimer); this.promptTimer = null }
-    this.promptId = ++this.seq
+    if (this.promptTimer) clearTimeout(this.promptTimer); this.promptId = ++this.seq
     this.write({ jsonrpc: "2.0", id: this.promptId, method: "session/prompt", params: { sessionId: this.agentSid, prompt: [{ type: "text", text }] } })
     this.promptTimer = setTimeout(() => { this.promptTimer = null; void this.finish("failed", "run_timeout") }, Math.max(1, runTimeoutMs))
   }
   async finish(outcome: string, reason?: string) {
     if (this.settled) return; this.settled = true; this.updatedAt = Date.now()
-    if (this.promptTimer) { clearTimeout(this.promptTimer); this.promptTimer = null }
-    try { this.proc.stdin.end() } catch {}
-    if (this.proc.exitCode === null || isPidAlive(this.proc.pid)) { if (this.killPid) await this.killPid(this.proc.pid).catch(() => {}); else try { process.kill(this.proc.pid, "SIGTERM") } catch {} }
+    if (this.promptTimer) { clearTimeout(this.promptTimer); this.promptTimer = null }; try { this.proc.stdin.end() } catch {}
+    if (this.proc.exitCode === null || isPidAlive(this.proc.pid)) await terminatePid(this.proc.pid, this.killPid)
     if (outcome !== "finished") await Promise.race([this.stderrDone, sleepMs(200)])
     const stderr = outcome !== "finished" && this.stderrTail.length > 0 ? this.stderrTail : null
     this.onEnd({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: this.job.repo ?? null, ticket: this.job.ticket ?? null, pr: this.job.pr ?? null, head: this.job.head ?? null, model: this.model, thread: validSessionId(this.sid), attempt: this.job.attempt, kind: this.job.kind, runner: this.runner, data: { session: this.sid, outcome, final: this.chunks.join("").trim() || null, ...(this.model ? { model: this.model } : {}), ...(reason ? { reason } : {}), ...(stderr ? { stderr } : {}) } })
   }
-  private async readStderr() {
-    const reader = this.proc.stderr.getReader(), dec = new TextDecoder()
-    const push = (chunk: string) => { if (!chunk) return; const next = this.stderrTail + chunk; this.stderrTail = next.length > 4096 ? next.slice(-4096) : next }
-    try { while (true) { const { value, done } = await reader.read(); if (done) break; push(dec.decode(value, { stream: true })) } push(dec.decode()) } catch {} finally { try { reader.releaseLock() } catch {} }
-  }
   private async readLoop() {
-    const reader = this.proc.stdout.getReader(), dec = new TextDecoder(); let buf = ""
+    let buf = ""
     const handle = (raw: string) => {
       if (!raw) return; let msg: unknown; try { msg = JSON.parse(raw) } catch { return }
       if (!isRecord(msg)) return; const method = msg.method, mid = msg.id, params = isRecord(msg.params) ? msg.params : {}
       if (method === "session/update") {
         if (this.sid !== "pending") { mkdirSync(this.logDir, { recursive: true }); appendFileSync(path.join(this.logDir, `${this.sid}.jsonl`), `${raw}\n`, "utf8") }
-        const u = isRecord(params.update) ? params.update : {}
-        if (u.sessionUpdate === "agent_message_chunk" && isRecord(u.content) && typeof u.content.text === "string") this.chunks.push(u.content.text)
+        const u = isRecord(params.update) ? params.update : {}; if (u.sessionUpdate === "agent_message_chunk" && isRecord(u.content) && typeof u.content.text === "string") this.chunks.push(u.content.text)
         this.updatedAt = Date.now(); return
       }
       if (typeof method === "string" && mid != null) {
@@ -399,81 +386,60 @@ class AcpClient {
       if (typeof mid !== "number") return; const w = this.pending.get(mid); if (w) { this.pending.delete(mid); w.resolve(msg); return }
       if (mid === this.promptId) void this.finish("error" in msg ? "failed" : (STOP_OUTCOMES[String(isRecord(msg.result) ? msg.result.stopReason : "")] ?? "failed"))
     }
-    try { while (true) { const { value, done } = await reader.read(); if (done) break; buf += dec.decode(value, { stream: true }); for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) { handle(buf.slice(0, nl).trim()); buf = buf.slice(nl + 1) } } handle((buf + dec.decode()).trim()) } catch {} finally { try { reader.releaseLock() } catch {} }
-    await Promise.race([this.proc.exited, sleepMs(1000)]); await this.finish("failed", "agent_exited")
+    await readStream(this.proc.stdout, (c) => { buf += c; for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) { handle(buf.slice(0, nl).trim()); buf = buf.slice(nl + 1) } })
+    handle(buf.trim()); await Promise.race([this.proc.exited, sleepMs(1000)]); await this.finish("failed", "agent_exited")
   }
 }
 
 export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Promise<{ readonly failed: Array<string>; readonly events: Array<CoordEvent> }> {
   const stateDir = expandHome(opts?.stateDir ?? DEFAULT_STATE_DIR), statePath = expandHome(opts?.statePath ?? path.join(stateDir, "acp-supervisor.json")), inboxDir = expandHome(opts?.inboxDir ?? path.join(stateDir, "acp-inbox")), logDir = expandHome(opts?.logDir ?? DEFAULT_LOG_DIR), journalDir = expandHome(opts?.journalDir ?? DEFAULT_JOURNAL_DIR)
   const registry = loadAcpRegistry(opts?.registry, opts?.configPath), timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000), runTimeoutMs = Math.max(1, opts?.runTimeoutMs ?? 900_000), intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500), wakeDebounceMs = Math.max(0, opts?.wakeDebounceMs ?? 1000)
-  const sessions = new Map<string, { client: AcpClient; prep?: PreparedAcpWorktree }>(), ended: Array<CoordEvent> = [], staleFailed: Array<string> = [], staleEvents: Array<CoordEvent> = []
+  const sessions = new Map<string, { client: AcpClient; prep?: PreparedAcpWorktree }>(), ended: Array<CoordEvent> = [], staleFailed: Array<string> = [], staleEvents: Array<CoordEvent> = [], wakeBuffer: Array<CoordEvent> = []
   let lastWakeAt = -Infinity, wakeTimer: ReturnType<typeof setTimeout> | null = null
-  const wakeBuffer: Array<CoordEvent> = []
-  const flushWake = (evs: ReadonlyArray<CoordEvent>) => {
-    if (!opts?.onWake || evs.length === 0) return
-    lastWakeAt = Date.now()
-    try { opts.onWake(evs) } catch {}
-  }
+  const flushWake = (evs: ReadonlyArray<CoordEvent>) => { if (opts?.onWake && evs.length > 0) { lastWakeAt = Date.now(); try { opts.onWake(evs) } catch {} } }
   const scheduleWake = (evs: ReadonlyArray<CoordEvent>) => {
-    if (!opts?.onWake) return
-    const wakeEvs = evs.filter(isWakeEvent)
-    if (wakeEvs.length === 0) return
-    const elapsed = Date.now() - lastWakeAt
-    if (wakeDebounceMs === 0 || (wakeTimer === null && elapsed >= wakeDebounceMs)) { flushWake(wakeEvs); return }
-    wakeBuffer.push(...wakeEvs)
-    if (wakeTimer === null) {
-      wakeTimer = setTimeout(() => {
-        wakeTimer = null
-        const pending = wakeBuffer.splice(0)
-        if (!stopping && pending.length > 0) flushWake(pending)
-      }, Math.max(1, wakeDebounceMs - elapsed))
-    }
+    const wakeEvs = opts?.onWake ? evs.filter(isWakeEvent) : []; if (wakeEvs.length === 0) return
+    const elapsed = Date.now() - lastWakeAt; if (wakeDebounceMs === 0 || (wakeTimer === null && elapsed >= wakeDebounceMs)) return flushWake(wakeEvs)
+    wakeBuffer.push(...wakeEvs); if (wakeTimer === null) wakeTimer = setTimeout(() => { wakeTimer = null; const p = wakeBuffer.splice(0); if (!stopping && p.length > 0) flushWake(p) }, Math.max(1, wakeDebounceMs - elapsed))
   }
   const saveState = () => atomicWriteJsonSync(statePath, { version: 1, supervisor_pid: process.pid, updated_at: Date.now(), sessions: Object.fromEntries(Array.from(sessions.entries(), ([id, s]) => [id, { session_id: id, runner: s.client.runner, pid: s.client.proc.pid, cwd: s.prep?.worktree ?? s.client.job.cwd ?? null, attempt: s.client.job.attempt, repo: s.client.job.repo ?? null, title: s.client.job.title, started_at: s.client.updatedAt }])) })
-  try {
-    const prev = JSON.parse(readFileSync(statePath, "utf8")) as unknown
-    if (isRecord(prev) && isRecord(prev.sessions)) {
-      for (const [sid, r] of Object.entries(prev.sessions)) if (isRecord(r)) {
-        if (typeof r.pid === "number" && isPidAlive(r.pid)) { if (opts?.killPid) await opts.killPid(r.pid).catch(() => {}); else try { process.kill(r.pid, "SIGTERM") } catch {} }
-        if (opts?.workspaceHooks?.cleanup && sOpt(r.cwd)) await opts.workspaceHooks.cleanup(sOpt(r.cwd)!).catch(() => {})
-        staleFailed.push(sid); staleEvents.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: sOpt(r.repo), thread: sid, attempt: sOpt(r.attempt), data: { session: sid, outcome: "failed", reason: "supervisor_restarted" } })
-      }
-      await appendEvents(journalDir, staleEvents)
+  const prev = readJsonRec(statePath)
+  if (prev && isRecord(prev.sessions)) {
+    for (const [sid, r] of Object.entries(prev.sessions)) if (isRecord(r)) {
+      if (typeof r.pid === "number" && isPidAlive(r.pid)) await terminatePid(r.pid, opts?.killPid)
+      if (opts?.workspaceHooks?.cleanup && sOpt(r.cwd)) await opts.workspaceHooks.cleanup(sOpt(r.cwd)!).catch(() => {})
+      staleFailed.push(sid); staleEvents.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: sOpt(r.repo), thread: sid, attempt: sOpt(r.attempt), data: { session: sid, outcome: "failed", reason: "supervisor_restarted" } })
     }
-  } catch {}
+    await appendEvents(journalDir, staleEvents)
+  }
   saveState()
   let stopping = Boolean(opts?.signal?.aborted); const onStop = () => { stopping = true }; process.on("SIGINT", onStop); process.on("SIGTERM", onStop); opts?.signal?.addEventListener("abort", onStop, { once: true })
   try {
     while (!stopping) {
       const batch: Array<CoordEvent> = []
-      if (existsSync(inboxDir)) {
-        for (const name of readdirSync(inboxDir).filter((n) => n.endsWith(".json") && !n.startsWith(".")).sort()) {
-          const src = path.join(inboxDir, name), procF = path.join(inboxDir, `.${name}.processing`); try { renameSync(src, procF) } catch { continue }
-          let env: UnknownRecord | null = null; try { const p = JSON.parse(readFileSync(procF, "utf8")); if (isRecord(p)) env = p } catch {} finally { try { unlinkSync(procF) } catch {} }
-          if (!env) continue; const kind = sOpt(env.type), sid = validSessionId(env.sessionId)
-          if (kind === "start") {
-            const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), ticket: typeof env.ticket === "number" ? env.ticket : null, pr: typeof env.pr === "number" ? env.pr : null, head: sOpt(env.head), modelSelection: isRecord(env.modelSelection) ? env.modelSelection : null, taskType: sOpt(env.taskType), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout), uiVisual: env.uiVisual === true, checkpointBundlePath: sOpt(env.checkpointBundlePath) }
-            try {
-              const prep = opts?.workspaceHooks?.prepare && sOpt(job.repo) ? await opts.workspaceHooks.prepare(job) : undefined, effJob = prep ? { ...job, cwd: prep.worktree, brief: `${job.brief}${prep.promptSuffix}` } : job
-              const rName = effJob.runner && effJob.runner in registry ? effJob.runner : Object.keys(registry).find((k) => registry[k]?.enabled !== false) ?? "claude", spec = registry[rName] ?? { command: [rName] }
-              const model = (isRecord(effJob.modelSelection) ? sOpt(effJob.modelSelection.model) : null) ?? sOpt(spec.default_model) ?? null
-              const home = opts?.isolateCommand ? DEFAULT_BUILDER_HOME : undefined, baseCmd = [...(Array.isArray(spec.command) ? spec.command : [spec.command]).map((x) => expandHome(String(x), home)), ...(spec.args ?? []).map((x) => expandHome(String(x), home))]
-              const work = effJob.cwd ?? process.cwd(), argv = opts?.isolateCommand ? opts.isolateCommand(baseCmd, work, effJob) : baseCmd
-              const envMap = stripSecretEnv(process.env); if (spec.env) Object.assign(envMap, stripSecretEnv(Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, expandHome(v, home)]))))
-              if (isGateJob(effJob.kind, effJob.taskType)) envMap.COORDINATOR_ROLE = "gate"; mkdirSync(logDir, { recursive: true })
-              const proc = Bun.spawn(argv, { cwd: opts?.isolateCommand ? "/" : work, env: envMap, stdin: "pipe", stdout: "pipe", stderr: "pipe" }) as AcpProc
-              const client = new AcpClient(rName, proc, effJob, logDir, (ev) => ended.push(ev), opts?.killPid, model, runTimeoutMs)
-              await client.rpc("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, timeoutMs)
-              const res = await client.rpc("session/new", { cwd: work, mcpServers: [] }, timeoutMs), agentSid = validSessionId(res.sessionId) ?? sid ?? `acp-${Date.now()}`
-              client.sid = sid ?? agentSid; client.agentSid = agentSid
-              if (spec.mode) await client.rpc("session/set_mode", { sessionId: agentSid, modeId: spec.mode }, timeoutMs).catch(() => {})
-              if (model) await client.rpc("session/set_model", { sessionId: agentSid, modelId: model }, timeoutMs).catch(() => {})
-              sessions.set(client.sid, { client, prep }); client.sendPrompt(effJob.brief); saveState()
-            } catch (err) { batch.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: job.repo ?? null, ticket: job.ticket ?? null, pr: job.pr ?? null, head: job.head ?? null, kind: job.kind, thread: sid, attempt: job.attempt, data: { session: sid, outcome: "failed", reason: errMsg(err) } }) }
-          } else if (kind === "send" && sid && typeof env.text === "string") { try { sessions.get(sid)?.client.sendPrompt(env.text) } catch {} }
-          else if (kind === "stop" && sid) { const s = sessions.get(sid); if (s) await s.client.finish("stopped", "cancelled") }
-        }
+      if (existsSync(inboxDir)) for (const name of readdirSync(inboxDir).filter((n) => n.endsWith(".json") && !n.startsWith(".")).sort()) {
+        const src = path.join(inboxDir, name), procF = path.join(inboxDir, `.${name}.processing`); try { renameSync(src, procF) } catch { continue }
+        const env = readJsonRec(procF); try { unlinkSync(procF) } catch {}
+        if (!env) continue; const kind = sOpt(env.type), sid = validSessionId(env.sessionId)
+        if (kind === "start") {
+          const job: AcpJob = { attempt: sOpt(env.attempt) ?? sid ?? `acp:${Date.now()}`, kind: sOpt(env.kind) ?? "build", title: sOpt(env.title) ?? "acp job", brief: typeof env.brief === "string" ? env.brief : "", runner: sOpt(env.runner) ?? undefined, repo: sOpt(env.repo), ticket: typeof env.ticket === "number" ? env.ticket : null, pr: typeof env.pr === "number" ? env.pr : null, head: sOpt(env.head), modelSelection: isRecord(env.modelSelection) ? env.modelSelection : null, taskType: sOpt(env.taskType), cwd: sOpt(env.cwd), base: sOpt(env.base), branch: sOpt(env.branch), checkout: sOpt(env.checkout), uiVisual: env.uiVisual === true, checkpointBundlePath: sOpt(env.checkpointBundlePath) }
+          try {
+            const prep = opts?.workspaceHooks?.prepare && sOpt(job.repo) ? await opts.workspaceHooks.prepare(job) : undefined, effJob = prep ? { ...job, cwd: prep.worktree, brief: `${job.brief}${prep.promptSuffix}` } : job
+            const rName = effJob.runner && effJob.runner in registry ? effJob.runner : Object.keys(registry).find((k) => registry[k]?.enabled !== false) ?? "claude", spec = registry[rName] ?? { command: [rName] }
+            const model = (isRecord(effJob.modelSelection) ? sOpt(effJob.modelSelection.model) : null) ?? sOpt(spec.default_model) ?? null, home = opts?.isolateCommand ? DEFAULT_BUILDER_HOME : undefined
+            const baseCmd = [...(Array.isArray(spec.command) ? spec.command : [spec.command]).map((x) => expandHome(String(x), home)), ...(spec.args ?? []).map((x) => expandHome(String(x), home))], work = effJob.cwd ?? process.cwd(), argv = opts?.isolateCommand ? opts.isolateCommand(baseCmd, work, effJob) : baseCmd
+            const envMap = stripSecretEnv(process.env); if (spec.env) Object.assign(envMap, stripSecretEnv(Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, expandHome(v, home)]))))
+            if (isGateJob(effJob.kind, effJob.taskType)) envMap.COORDINATOR_ROLE = "gate"; mkdirSync(logDir, { recursive: true })
+            const client = new AcpClient(rName, Bun.spawn(argv, { cwd: opts?.isolateCommand ? "/" : work, env: envMap, stdin: "pipe", stdout: "pipe", stderr: "pipe" }), effJob, logDir, (ev) => ended.push(ev), opts?.killPid, model, runTimeoutMs)
+            await client.rpc("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, timeoutMs)
+            const res = await client.rpc("session/new", { cwd: work, mcpServers: [] }, timeoutMs), agentSid = validSessionId(res.sessionId) ?? sid ?? `acp-${Date.now()}`
+            client.sid = sid ?? agentSid; client.agentSid = agentSid
+            if (spec.mode) await client.rpc("session/set_mode", { sessionId: agentSid, modeId: spec.mode }, timeoutMs).catch(() => {})
+            if (model) await client.rpc("session/set_model", { sessionId: agentSid, modelId: model }, timeoutMs).catch(() => {})
+            sessions.set(client.sid, { client, prep }); client.sendPrompt(effJob.brief); saveState()
+          } catch (err) { batch.push({ v: JOURNAL_SCHEMA_VERSION, ts: Date.now(), event: "run_ended", actor: "acp-supervisor", repo: job.repo ?? null, ticket: job.ticket ?? null, pr: job.pr ?? null, head: job.head ?? null, kind: job.kind, thread: sid, attempt: job.attempt, data: { session: sid, outcome: "failed", reason: errMsg(err) } }) }
+        } else if (kind === "send" && sid && typeof env.text === "string") { try { sessions.get(sid)?.client.sendPrompt(env.text) } catch {} }
+        else if (kind === "stop" && sid) { const s = sessions.get(sid); if (s) await s.client.finish("stopped", "cancelled") }
       }
       for (const ev of ended.splice(0)) {
         const d = isRecord(ev.data) ? ev.data : {}, sid = sOpt(d.session) ?? sOpt(ev.thread), entry = sid ? sessions.get(sid) : undefined

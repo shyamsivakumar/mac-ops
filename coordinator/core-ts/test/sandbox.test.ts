@@ -17,7 +17,9 @@ import {
   isGateJob,
   loadAcpRegistry,
   makeAcpAdapter,
+  parseBuilderReply,
   prepareAcpWorktree,
+  runHostBlindGate,
   runIsolationProbes,
   serveAcpSupervisor,
   stripSecretEnv,
@@ -747,4 +749,199 @@ describe("blind gate skip, real-git shallow bundle round-trip, and event-driven 
       { repo: "o/r2", head: sha2, checkout: "/co2", stateDir: "/tmp/state" },
     ])
   })
+})
+
+describe("parseBuilderReply, runHostBlindGate, and untrusted uid=502 bundle fuzzing", () => {
+  test("parseBuilderReply property tests across inline prose, backticks, earlier lines, and empty inputs", () => {
+    expect(parseBuilderReply("")).toEqual({ kind: "unparseable" })
+    expect(parseBuilderReply("   \n\t\n  ")).toEqual({ kind: "unparseable" })
+    expect(parseBuilderReply(null)).toEqual({ kind: "unparseable" })
+    expect(parseBuilderReply(undefined)).toEqual({ kind: "unparseable" })
+    expect(parseBuilderReply("...before editing props.ts.BLOCKED_ENV: missing file\n\n")).toEqual({ kind: "blocked", reason: "missing file" })
+    expect(parseBuilderReply("Remember `BLOCKED_ENV: fake` stays ignored")).toEqual({ kind: "done", text: "Remember `BLOCKED_ENV: fake` stays ignored" })
+    expect(parseBuilderReply("BLOCKED_ENV: earlier blocker\nResolved and tests pass.")).toEqual({ kind: "done", text: "BLOCKED_ENV: earlier blocker\nResolved and tests pass." })
+    expect(parseBuilderReply("BLOCKED_ENV:   ")).toEqual({ kind: "done", text: "BLOCKED_ENV:" })
+
+    let seed = 0x9e3779b9
+    const nextInt = (mod: number) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % mod }
+    for (let i = 0; i < 200; i++) {
+      const reason = `err-${i}-${nextInt(9999)}`, prefix = nextInt(2) === 0 ? `prose-${i}.` : ""
+      const trailingBlanks = "\n".repeat(nextInt(3))
+      const mode = nextInt(4)
+      if (mode === 0) {
+        const raw = `line1\n${prefix}BLOCKED_ENV: ${reason}${trailingBlanks}`
+        expect(parseBuilderReply(raw)).toEqual({ kind: "blocked", reason })
+      } else if (mode === 1) {
+        const raw = `note \`BLOCKED_ENV: ${reason}\` end${trailingBlanks}`
+        expect(parseBuilderReply(raw)).toEqual({ kind: "done", text: raw.trim() })
+      } else if (mode === 2) {
+        const raw = `BLOCKED_ENV: ${reason}\nfinal-ok-${i}${trailingBlanks}`
+        expect(parseBuilderReply(raw)).toEqual({ kind: "done", text: raw.trim() })
+      } else {
+        const raw = `${" \t\n".repeat(1 + nextInt(4))}`
+        expect(parseBuilderReply(raw)).toEqual({ kind: "unparseable" })
+      }
+    }
+  })
+
+  test("deliverAcpWorktree uses parseBuilderReply so backticked BLOCKED_ENV does not open blocked_env", async () => {
+    const meta = {
+      sessionId: "acp-b1", runner: "claude", attempt: "att-b1", kind: "build",
+      repo: "o/demo", ticket: 8, pr: 8, head: SHA_NEW, model: "opus", title: "T",
+      worktree: "/wt/1", checkout: "/co/demo", baseSha: SHA_BASE, baseBranch: "main",
+      targetBranch: "acp/pr-8", isGate: false,
+    }
+    const backticked = await deliverAcpWorktree(
+      meta,
+      { v: JOURNAL_SCHEMA_VERSION, ts: 1, event: "run_ended", data: { outcome: "finished", final: "Do not emit `BLOCKED_ENV: x`" } },
+      { wrapperPath: "/w", runCmdBytes: async () => ({ rc: 0, stdout: new Uint8Array(), stderr: "" }) },
+    )
+    expect(backticked.event.data).toMatchObject({ outcome: "failed", reason: "no_commits_produced" })
+    expect(backticked.extraEvents).toHaveLength(0)
+
+    const inlineBlocked = await deliverAcpWorktree(
+      meta,
+      { v: JOURNAL_SCHEMA_VERSION, ts: 2, event: "run_ended", data: { outcome: "finished", final: "...before editing props.ts.BLOCKED_ENV: missing file" } },
+      { wrapperPath: "/w", runCmdBytes: async () => ({ rc: 0, stdout: new Uint8Array(), stderr: "" }) },
+    )
+    expect(inlineBlocked.event.data).toMatchObject({ outcome: "blocked_env", reason: "blocked_env", detail: "missing file" })
+    expect(inlineBlocked.extraEvents).toHaveLength(1)
+  })
+
+  test("runHostBlindGate invokes claude -p --model opus --tools '' with prompt on stdin", async () => {
+    const calls: Array<{ argv: ReadonlyArray<string>; opts?: { stdin?: string | Uint8Array; timeoutMs?: number } }> = []
+    const prompt = "## Git Diff\n+export const x = 1\n"
+    const res = await runHostBlindGate({
+      prompt,
+      exec: async (argv, opts) => {
+        calls.push({ argv, opts })
+        return { code: 0, stdout: "  CHECK: PASS\nVERDICT: PASS  \n", stderr: "" }
+      },
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.argv).toEqual(["claude", "-p", "--model", "opus", "--tools", ""])
+    expect(calls[0]!.opts?.stdin).toBe(prompt)
+    expect(calls[0]!.opts?.timeoutMs).toBe(180_000)
+    expect(res.ok).toBe(true)
+    expect(res.reply).toBe("CHECK: PASS\nVERDICT: PASS")
+    expect(res.reviewerModel).toBe("opus")
+    expect(res.thread).toMatch(/^host-gate-[0-9a-f]{12}$/)
+    expect(res.error).toBeUndefined()
+
+    const failRes = await runHostBlindGate({
+      prompt,
+      model: "sonnet",
+      timeoutMs: 5000,
+      exec: async (argv, opts) => {
+        calls.push({ argv, opts })
+        return { code: 2, stdout: "", stderr: "rate limited\n" }
+      },
+    })
+    expect(calls[1]!.argv).toEqual(["claude", "-p", "--model", "sonnet", "--tools", ""])
+    expect(calls[1]!.opts?.timeoutMs).toBe(5000)
+    expect(failRes).toMatchObject({ ok: false, reply: "", reviewerModel: "sonnet", error: "rate limited" })
+
+    const emptyRes = await runHostBlindGate({ prompt, exec: async () => ({ code: 0, stdout: "   \n", stderr: "" }) })
+    expect(emptyRes.ok).toBe(false)
+    expect(emptyRes.error).toBeUndefined()
+  })
+
+  test("untrusted uid=502 bundle handoff fuzz tests: adversarial branches, symlinks, and forbidden CI workflows", async () => {
+    const adversarialBranches = [
+      "--upload-pack=/tmp/pwn",
+      "-c",
+      "../escape",
+      "a/../b",
+      "foo..bar",
+      "/leading",
+      "trailing/",
+      "a//b",
+      "bad.lock",
+      "bad@{0}",
+      "ctrl\x00null",
+      "ctrl\nnl",
+      "ctrl\rcr",
+      "ctrl\ttab",
+      "ctrl\x1besc",
+      "has space",
+      "semi;colon",
+    ]
+    const home = makeTmp("fuzz-home-"), wtRoot = makeTmp("fuzz-wt-"), tmpDir = makeTmp("fuzz-tmp-")
+    const origin = path.join(tmpDir, "origin.git"), checkout = path.join(home, "Code", "demo")
+    mkdirSync(path.join(home, "Code"), { recursive: true })
+    const mustGit = async (argv: ReadonlyArray<string>) => {
+      const r = await execCmd(["git", ...argv])
+      if (r.code !== 0) throw new Error(`git ${argv.join(" ")} failed: ${r.stderr}`)
+      return r.stdout.trim()
+    }
+    await mustGit(["init", "--bare", "-b", "main", origin])
+    await mustGit(["clone", origin, checkout])
+    await mustGit(["-C", checkout, "config", "user.name", "Host"])
+    await mustGit(["-C", checkout, "config", "user.email", "host@local"])
+    writeFileSync(path.join(checkout, "README.md"), "init\n")
+    await mustGit(["-C", checkout, "add", "-A"])
+    await mustGit(["-C", checkout, "commit", "-m", "init"])
+    await mustGit(["-C", checkout, "push", "-u", "origin", "main"])
+    const baseSha = await mustGit(["-C", checkout, "rev-parse", "HEAD"])
+
+    for (const bad of adversarialBranches) {
+      expect(() => buildBundleInCommand({ worktree: "/wt/1", branch: bad, wrapperPath: "/w" })).toThrow()
+      expect(() => buildBundleOutCommand({ worktree: "/wt/1", base: bad, wrapperPath: "/w" })).toThrow()
+      const prep = await prepareAcpWorktree(
+        { attempt: "fuzz-b", kind: "gate", title: "G", brief: "VERDICT: PASS", repo: "o/demo", head: baseSha, branch: bad, base: bad },
+        { home, worktreesRoot: wtRoot, tmpDir, wrapperPath: "/w" },
+      )
+      expect(prep.baseBranch).toBe("main")
+      expect(prep.targetBranch).toMatch(/^acp\/fuzz-b-/)
+      const delBadBranch = await deliverAcpWorktree(
+        { sessionId: "acp-f", runner: "claude", attempt: "fuzz-b", kind: "build", repo: "o/demo", ticket: 1, pr: null, head: null, model: "opus", title: "F", worktree: path.join(wtRoot, "wt1"), checkout, baseSha, baseBranch: "main", targetBranch: bad, isGate: false },
+        { v: JOURNAL_SCHEMA_VERSION, ts: 1, event: "run_ended", data: { outcome: "finished" } },
+        { tmpDir, wrapperPath: "/w", runCmdBytes: async () => ({ rc: 0, stdout: new TextEncoder().encode("X"), stderr: "" }) },
+      )
+      expect(delBadBranch.event.data).toMatchObject({ outcome: "failed", reason: "delivery_rejected" })
+    }
+
+    const wtSymlinkOut = makeTmp("fuzz-sym-out-"), wtRealIn = path.join(wtRoot, "real-in"), wtSymlinkIn = path.join(wtRoot, "sym-in"), wtSymlinkEsc = path.join(wtRoot, "sym-esc")
+    mkdirSync(wtRealIn)
+    symlinkSync(wtRealIn, wtSymlinkIn)
+    symlinkSync(wtSymlinkOut, wtSymlinkEsc)
+    expect(() => validateWorktreePath(wtSymlinkIn, wtRoot)).toThrow("symlink")
+    expect(() => validateWorktreePath(wtSymlinkEsc, wtRoot)).toThrow("escapes root")
+    expect(await cleanupAcpWorktree(wtSymlinkIn, { worktreesRoot: wtRoot, runCmd: async () => ({ rc: 0, stdout: "", stderr: "" }) })).toBe(false)
+
+    const bundleWork = path.join(tmpDir, "untrusted-502")
+    await mustGit(["clone", origin, bundleWork])
+    await mustGit(["-C", bundleWork, "config", "user.name", "uid502"])
+    await mustGit(["-C", bundleWork, "config", "user.email", "502@local"])
+    symlinkSync("/etc/passwd", path.join(bundleWork, "leak"))
+    await mustGit(["-C", bundleWork, "add", "leak"])
+    await mustGit(["-C", bundleWork, "commit", "-m", "symlink attack"])
+    const symBundle = await execCmdBytes(["git", "-C", bundleWork, "bundle", "create", "-", `${baseSha}..HEAD`])
+    expect(symBundle.code).toBe(0)
+    const delSym = await deliverAcpWorktree(
+      { sessionId: "acp-sym", runner: "claude", attempt: "fuzz-sym", kind: "build", repo: "o/demo", ticket: 2, pr: null, head: null, model: "opus", title: "Sym", worktree: path.join(wtRoot, "wt-sym"), checkout, baseSha, baseBranch: "main", targetBranch: "coord/sym-rejected", isGate: false },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 2, event: "run_ended", data: { outcome: "finished" } },
+      { tmpDir, wrapperPath: "/w", runCmdBytes: async () => ({ rc: symBundle.code, stdout: symBundle.stdout, stderr: symBundle.stderr }) },
+    )
+    expect(delSym.event.data).toMatchObject({ outcome: "failed", reason: "delivery_rejected" })
+    expect((await execCmd(["git", "-C", origin, "rev-parse", "--verify", "refs/heads/coord/sym-rejected"])).code).not.toBe(0)
+
+    const ciWork = path.join(tmpDir, "untrusted-502-ci")
+    await mustGit(["clone", origin, ciWork])
+    await mustGit(["-C", ciWork, "config", "user.name", "uid502"])
+    await mustGit(["-C", ciWork, "config", "user.email", "502@local"])
+    mkdirSync(path.join(ciWork, ".github", "workflows"), { recursive: true })
+    writeFileSync(path.join(ciWork, ".github", "workflows", "x.yml"), "on: push\n")
+    await mustGit(["-C", ciWork, "add", "-A"])
+    await mustGit(["-C", ciWork, "commit", "-m", "ci attack"])
+    const ciBundle = await execCmdBytes(["git", "-C", ciWork, "bundle", "create", "-", `${baseSha}..HEAD`])
+    expect(ciBundle.code).toBe(0)
+    const delCi = await deliverAcpWorktree(
+      { sessionId: "acp-ci", runner: "claude", attempt: "fuzz-ci", kind: "build", repo: "o/demo", ticket: 3, pr: null, head: null, model: "opus", title: "CI", worktree: path.join(wtRoot, "wt-ci"), checkout, baseSha, baseBranch: "main", targetBranch: "coord/ci-rejected", isGate: false },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 3, event: "run_ended", data: { outcome: "finished" } },
+      { tmpDir, wrapperPath: "/w", runCmdBytes: async () => ({ rc: ciBundle.code, stdout: ciBundle.stdout, stderr: ciBundle.stderr }) },
+    )
+    expect(delCi.event.data).toMatchObject({ outcome: "failed", reason: "delivery_rejected" })
+    expect((await execCmd(["git", "-C", origin, "rev-parse", "--verify", "refs/heads/coord/ci-rejected"])).code).not.toBe(0)
+  }, 15_000)
 })
