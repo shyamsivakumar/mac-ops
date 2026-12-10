@@ -351,7 +351,6 @@ assert '(deny file-write*)(allow file-write* (literal "/dev/null")' in strict
 assert f'(deny file-write* (subpath {json.dumps(wt)})' in strict
 assert '(deny network-outbound (remote ip "*:*"))' in strict
 assert '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote tcp "*:53"))' in strict
-assert '(deny network-outbound (remote ip "localhost:*"))' in strict
 
 # 3. build_clean_env strips secrets and COORDINATOR_ROLE unless --role gate
 dirty = {
@@ -368,6 +367,7 @@ assert "COORDINATOR_ROLE" not in env_default
 assert env_default["SAFE_VAR"] == "keep"
 assert env_default["HOME"] == builder_home
 assert env_default["TMPDIR"] == sc
+assert env_default["CLAUDE_CODE_TMPDIR"] == sc
 assert env_default["LANG"] == "C"
 
 env_gate = ns["build_clean_env"](dirty, sc, role="gate", builder_home=builder_home)

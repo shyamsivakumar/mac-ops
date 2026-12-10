@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Cause, Effect, Exit, Fiber, Schema } from "effect"
 import { runCli } from "../src/cli"
+import { answer as answerDecision, enqueue as enqueueDecision, pending as pendingDecisions } from "../src/decision_queue"
 import { JournalEventSchema } from "../src/events.generated"
+import { readJournal } from "../src/journal"
+import { formatStatusLine, summarizeStatus } from "../src/status_line"
 import {
   ActivityFailedError,
   ActivityTimeoutError,
@@ -496,5 +499,180 @@ describe("CLI replay, decide, and shell --dry-run integration", () => {
     expect(shellOut.dry_run).toBe(true)
     expect(shellOut.concurrency.max_in_flight).toBe(8)
     expect(shellOut.concurrency.peak_in_flight).toBeLessThanOrEqual(8)
+  })
+})
+
+describe("status_line, decision_queue, and coord learn CLI", () => {
+  test("summarizeStatus and coord status-line --json match status_line.py semantics", async () => {
+    const dir = makeTempDir()
+    const jdir = path.join(dir, "journal")
+    const blockedPath = path.join(dir, "providers-blocked.json")
+    const decisionsPath = path.join(dir, "decisions.json")
+    const now = 1765236000
+
+    const journalRows = [
+      JSON.stringify({ ts: now - 100, event: "merged", repo: "shyamsivakumar/mac-ops", pr: 1 }),
+      JSON.stringify({ ts: now - 90000, event: "merged", repo: "shyamsivakumar/mac-ops", pr: 2 }),
+      JSON.stringify({ ts: now - 200, event: "gate_queued", repo: "shyamsivakumar/mac-ops", pr: 10 }),
+      JSON.stringify({ ts: now - 150, event: "gate_verdict", repo: "shyamsivakumar/mac-ops", pr: 10, data: { verdict: "PASS" } }),
+      JSON.stringify({ ts: now - 140, event: "gate_queued", repo: "shyamsivakumar/mac-ops", pr: 11 }),
+      JSON.stringify({ ts: now - 130, event: "gate_verdict", repo: "shyamsivakumar/mac-ops", pr: 11, data: { verdict: "FAIL" } }),
+      JSON.stringify({ ts: now - 120, event: "round_cap", repo: "shyamsivakumar/mac-ops", pr: 12 }),
+      JSON.stringify({ ts: now - 120, event: "round_cap", repo: "shyamsivakumar/mac-ops", pr: 13 }),
+      JSON.stringify({ ts: now - 100, event: "round_cap_extended", repo: "shyamsivakumar/mac-ops", pr: 13 }),
+      JSON.stringify({ ts: now - 7500, event: "attempt_started", attempt: "att-stalled" }),
+      JSON.stringify({ ts: now - 600, event: "attempt_started", attempt: "att-fresh" }),
+      JSON.stringify({ ts: now - 8000, event: "attempt_started", attempt: "att-done" }),
+      JSON.stringify({ ts: now - 7900, event: "attempt_ended", attempt: "att-done" }),
+      JSON.stringify({ ts: now - 100, event: "provider_blocked", data: { provider: "p1", expires_at: now + 600 } }),
+      JSON.stringify({ ts: now - 100, event: "provider_blocked", data: { provider: "p2", expires_at: now + 600 } }),
+      "{not-valid-json",
+    ]
+    mkdirSync(jdir, { recursive: true })
+    writeFileSync(path.join(jdir, "events-2025-12.jsonl"), `${journalRows.join("\n")}\n`, "utf8")
+    writeFileSync(
+      blockedPath,
+      JSON.stringify({ blocked: { p2: { expires_at: now - 10 }, p3: { expires_at: now + 1200 } } }),
+      "utf8"
+    )
+    writeFileSync(
+      decisionsPath,
+      JSON.stringify({
+        items: [
+          { id: "c-done", status: "answered", created_at: now - 10000 },
+          { id: "c-open", status: "open", created_at: now - 95 * 60 },
+        ],
+      }),
+      "utf8"
+    )
+
+    const snap = summarizeStatus({ journalDir: jdir, blockedFile: blockedPath, decisionsFile: decisionsPath, now })
+    expect(snap).toEqual({
+      merges: 1,
+      open_prs_at_gate: 1,
+      round_cap_prs: 1,
+      stalled_attempts: 1,
+      blocked_providers: 2,
+      unreadable_lines: 1,
+      oldest_waiting_on_shyam: { id: "c-open", age_minutes: 95 },
+    })
+    expect(formatStatusLine(snap)).toBe(
+      "merges=1 gate=1 round_cap=1 stalled=1 blocked=2 waiting_shyam=c-open(1h35m) unreadable=1"
+    )
+
+    const cliJson = await Effect.runPromise(
+      runCli([
+        "status-line",
+        "--journal-dir", jdir,
+        "--blocked-file", blockedPath,
+        "--decisions-file", decisionsPath,
+        "--now", String(now),
+        "--json",
+      ])
+    )
+    expect(cliJson.code).toBe(0)
+    expect(JSON.parse(cliJson.stdout ?? "")).toEqual(snap)
+
+    const badCli = await Effect.runPromise(runCli(["status-line", "--hours", "-1"]))
+    expect(badCli.code).toBe(1)
+  })
+
+  test("decision_queue enqueue, duplicate, answer, and CLI decision-queue enqueue --json", async () => {
+    const dir = makeTempDir()
+    const queuePath = path.join(dir, "decision-queue.json")
+    const jdir = path.join(dir, "journal")
+    const now = 1765236000
+
+    await expect(
+      enqueueDecision(
+        { subject: "bad-cat", category: "ordinary", default: "hold", deadline: now + 600 },
+        { queuePath, journalDir: jdir, now }
+      )
+    ).rejects.toThrow(/irreversible category/)
+
+    const enq1 = await enqueueDecision(
+      {
+        subject: "hold-pr-1",
+        category: "merge_holds",
+        title: "Merge PR #1?",
+        default: "hold",
+        deadline: now + 3600,
+        options: ["merge", "hold"],
+      },
+      { queuePath, journalDir: jdir, now }
+    )
+    expect(enq1.status).toBe("queued")
+    expect(enq1.item.category).toBe("merge_hold")
+
+    const dup = await enqueueDecision(
+      {
+        subject: "hold-pr-1",
+        category: "merge_hold",
+        default: "hold",
+        deadline: now + 3600,
+      },
+      { queuePath, journalDir: jdir, now: now + 10 }
+    )
+    expect(dup.status).toBe("duplicate")
+    expect(Object.keys(pendingDecisions({ queuePath, journalDir: jdir }))).toEqual(["hold-pr-1"])
+
+    expect(await answerDecision("hold-pr-1", "invalid-opt", { queuePath, journalDir: jdir, now: now + 20 })).toBeNull()
+    expect(await answerDecision("hold-pr-1", "merge", { queuePath, journalDir: jdir, now: now + 4000 })).toBeNull()
+
+    const ans = await answerDecision("hold-pr-1", "merge", { queuePath, journalDir: jdir, now: now + 30 })
+    expect(ans?.subject).toBe("hold-pr-1")
+    expect(ans?.answer).toBe("merge")
+    expect(ans?.by).toBe("shyam")
+    expect(pendingDecisions({ queuePath, journalDir: jdir })).toEqual({})
+
+    const cliItem = {
+      subject: "cli-spend-1",
+      category: "spend",
+      title: "Approve $10 spend?",
+      default: "deny",
+      deadline: "2027-01-01T00:00:00Z",
+      options: ["approve", "deny"],
+    }
+    const cliEnq = await Effect.runPromise(
+      runCli([
+        "decision-queue",
+        "enqueue",
+        "--queue", queuePath,
+        "--journal-dir", jdir,
+        "--now", String(now + 40),
+        "--json",
+        JSON.stringify(cliItem),
+      ])
+    )
+    expect(cliEnq.code).toBe(0)
+    const cliPayload = JSON.parse(cliEnq.stdout ?? "") as { status: string; item: { subject: string; category: string } }
+    expect(cliPayload.status).toBe("queued")
+    expect(cliPayload.item.subject).toBe("cli-spend-1")
+    expect(cliPayload.item.category).toBe("spend")
+
+    const jres = await Effect.runPromise(readJournal(jdir))
+    expect(jres.malformedCount).toBe(0)
+    expect(jres.unknownCount).toBe(0)
+    expect(jres.events.map((e) => e.event)).toEqual([
+      "decision_queued",
+      "decision",
+      "decision_queue_cleared",
+      "decision_queued",
+    ])
+  })
+
+  test("coord learn --cases ... --json runs self-healing eval gate", async () => {
+    const seedCases = path.join(coreTsRoot, "evals", "cases", "seed-cases.json")
+    const out = await Effect.runPromise(runCli(["learn", "--cases", seedCases, "--json"]))
+    expect(out.code).toBe(0)
+    const payload = JSON.parse(out.stdout ?? "") as {
+      total: number
+      precision: number
+      precisionGatePassed: boolean
+      requiredFnCount: number
+    }
+    expect(payload.total).toBeGreaterThan(0)
+    expect(payload.precisionGatePassed).toBe(true)
+    expect(payload.requiredFnCount).toBe(0)
   })
 })

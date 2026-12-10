@@ -152,13 +152,20 @@ done
 if [[ -n "$NPM_BIN" ]]; then
   NODE_DIR="$(dirname "$NPM_BIN")"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp"
+    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code"
   else
-    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp
+    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code
     chown -R "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin" "${BUILDER_HOME}/.local/lib"
   fi
 else
-  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp install" >&2
+  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp and @anthropic-ai/claude-code install" >&2
+fi
+
+BUILDER_KEYCHAIN="${BUILDER_HOME}/Library/Keychains/login.keychain-db"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] ensure empty isolated keychain at ${BUILDER_KEYCHAIN} for ${BUILDER_USER}"
+else
+  sudo -iu "$BUILDER_USER" sh -c "mkdir -p \"\$HOME/Library/Keychains\" && if [ ! -e \"\$HOME/Library/Keychains/login.keychain-db\" ]; then security create-keychain -p \"\" \"\$HOME/Library/Keychains/login.keychain-db\"; fi && security default-keychain -s \"\$HOME/Library/Keychains/login.keychain-db\" && security set-keychain-settings \"\$HOME/Library/Keychains/login.keychain-db\" && security unlock-keychain -p \"\" \"\$HOME/Library/Keychains/login.keychain-db\""
 fi
 
 echo "==> Step 5: Install ${WRAPPER_DST} (root:wheel 0755)"

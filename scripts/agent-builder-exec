@@ -129,12 +129,11 @@ def build_seatbelt_profile(
         + '(deny file-read-data (subpath %s) (subpath "/private/tmp") (subpath "/private/var/folders"))\n'
         % lit(host_home)
         + "(allow file-read-data %s)\n" % reads
-        + '(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|gh|\\.aws)(/|$)"))\n'
+        + '(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|\\.config/gh|\\.aws)(/|$)"))\n'
         + '(deny file-write*)(allow file-write* (literal "/dev/null") %s)%s\n'
         % (writes, checkout_deny)
         + '(deny network-outbound (remote ip "*:*"))\n'
-        + '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote tcp "*:53"))\n'
-        + '(deny network-outbound (remote ip "localhost:*"))'
+        + '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote tcp "*:53"))'
     )
 
 
@@ -145,6 +144,7 @@ def build_clean_env(environ, scratch, role=None, builder_home=BUILDER_HOME):
         clean_env["COORDINATOR_ROLE"] = "gate"
     clean_env["HOME"] = builder_home
     clean_env["TMPDIR"] = scratch
+    clean_env["CLAUDE_CODE_TMPDIR"] = scratch
     clean_env.setdefault("LANG", "C")
     clean_env["PATH"] = DEFAULT_PATH
     return clean_env

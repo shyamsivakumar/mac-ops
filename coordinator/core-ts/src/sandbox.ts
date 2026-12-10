@@ -244,11 +244,51 @@ async function runCmd(
   return { rc, stdout, stderr }
 }
 
+async function resolveTargetAgentPids(pid: number): Promise<Array<number>> {
+  const uidRes = await runCmd(["/bin/ps", "-o", "uid=", "-p", String(pid)])
+  const uid = uidRes.stdout.trim()
+  if (uid === "0") {
+    const allRes = await runCmd(["/bin/ps", "-axo", "pid=,ppid=,uid="])
+    if (allRes.rc === 0) {
+      const children: Array<number> = []
+      const rows = allRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => l.split(/\s+/))
+        .map(([p, pp, u]) => ({ pid: Number(p), ppid: Number(pp), uid: u }))
+        .filter((r) => Number.isInteger(r.pid) && r.pid > 1)
+      const queue = [pid]
+      const seen = new Set<number>([pid])
+      while (queue.length > 0) {
+        const cur = queue.shift()!
+        for (const row of rows) {
+          if (row.ppid === cur && !seen.has(row.pid)) {
+            seen.add(row.pid)
+            queue.push(row.pid)
+            if (row.uid === "502") children.push(row.pid)
+          }
+        }
+      }
+      if (children.length > 0) return children
+    }
+  }
+  return [pid]
+}
+
 /** Terminate an `agent-builder`-owned process via `sudo` `--kill` with `cwd: "/"`. */
 export async function killAgentPid(pid: number, wrapperPath?: string): Promise<KillAgentResult> {
-  const argv = buildKillCommand(pid, wrapperPath)
-  const res = await runCmd(argv, { cwd: "/" })
-  return { ok: res.rc === 0, rc: res.rc, stderr: res.stderr }
+  if (!Number.isInteger(pid) || pid <= 1) {
+    throw new Error(`Invalid agent pid: ${pid}`)
+  }
+  const targets = await resolveTargetAgentPids(pid)
+  let lastRes = { rc: 0, stderr: "" }
+  for (const targetPid of targets) {
+    const argv = buildKillCommand(targetPid, wrapperPath)
+    const res = await runCmd(argv, { cwd: "/" })
+    if (res.rc !== 0) lastRes = { rc: res.rc, stderr: res.stderr }
+  }
+  return { ok: lastRes.rc === 0, rc: lastRes.rc, stderr: lastRes.stderr }
 }
 
 function wrapProbeCmd(cmd: ReadonlyArray<string>, wrapperPath: string): Array<string> {
