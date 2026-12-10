@@ -129,7 +129,7 @@ for d in "${SHYAM_LOCKED_DIRS[@]}"; do
   fi
 done
 
-echo "==> Step 4: Copy read-only agy-acp & install @agentclientprotocol/claude-agent-acp and @agentclientprotocol/codex-acp"
+echo "==> Step 4: Copy read-only agy-acp, cursor-agent & agy; install claude-agent-acp and codex-acp"
 AGY_SRC="${SHYAM_HOME}/.local/opt/agy-acp/current"
 AGY_DST="${BUILDER_HOME}/.local/opt/agy-acp/current"
 if [[ -d "$AGY_SRC" ]]; then
@@ -140,6 +140,34 @@ if [[ -d "$AGY_SRC" ]]; then
   run_cmd chmod -R a+rX,u-w,go-w "$AGY_DST"
 else
   echo "Skipping agy-acp copy (not found at ${AGY_SRC})"
+fi
+
+CURSOR_AGENT_LINK="${SHYAM_HOME}/.local/bin/cursor-agent"
+if [[ -e "$CURSOR_AGENT_LINK" ]]; then
+  CURSOR_AGENT_REAL="$(readlink -f "$CURSOR_AGENT_LINK")"
+  CURSOR_AGENT_DIR="$(dirname "$CURSOR_AGENT_REAL")"
+  CURSOR_DST="${BUILDER_HOME}/.local/opt/cursor-agent/current"
+  if [[ -d "$CURSOR_AGENT_DIR" ]]; then
+    run_cmd mkdir -p "${BUILDER_HOME}/.local/opt/cursor-agent"
+    run_cmd rm -rf "$CURSOR_DST"
+    run_cmd cp -RL "$CURSOR_AGENT_DIR" "$CURSOR_DST"
+    run_cmd chown -R root:wheel "$CURSOR_DST"
+    run_cmd chmod -R a+rX,u-w,go-w "$CURSOR_DST"
+    run_cmd ln -sfn "${CURSOR_DST}/cursor-agent" "${BUILDER_HOME}/.local/bin/cursor-agent"
+    run_cmd chown -h "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin/cursor-agent"
+  fi
+else
+  echo "Skipping cursor-agent copy (not found at ${CURSOR_AGENT_LINK})"
+fi
+
+AGY_CLI_SRC="${SHYAM_HOME}/.local/bin/agy"
+if [[ -f "$AGY_CLI_SRC" ]]; then
+  run_cmd install -d -m 0755 -o root -g wheel "${BUILDER_HOME}/.local/opt/agy"
+  run_cmd install -m 0755 -o root -g wheel "$AGY_CLI_SRC" "${BUILDER_HOME}/.local/opt/agy/agy"
+  run_cmd ln -sfn "${BUILDER_HOME}/.local/opt/agy/agy" "${BUILDER_HOME}/.local/bin/agy"
+  run_cmd chown -h "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin/agy"
+else
+  echo "Skipping agy CLI copy (not found at ${AGY_CLI_SRC})"
 fi
 
 NPM_BIN=""

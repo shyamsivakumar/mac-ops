@@ -159,7 +159,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 40
 }
 
 describe("acp.ts registry, config resolution, isolation & launch command", () => {
-  test("loads coordinator/config/acp_runners.json with claude and codex enabled and expands ~ paths", () => {
+  test("loads coordinator/config/acp_runners.json with all 4 ACP runners enabled and expands ~ paths", () => {
     const cfgPath = resolveAcpConfigPath()
     expect(cfgPath.endsWith(path.join("coordinator", "config", "acp_runners.json"))).toBe(true)
     expect(existsSync(cfgPath)).toBe(true)
@@ -172,8 +172,10 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     expect(reg.codex?.enabled).toBe(true)
     expect(reg.codex?.note).toBeUndefined()
     expect(reg.codex?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
-    expect(reg.antigravity?.enabled).toBe(false)
-    expect(reg.cursor?.enabled).toBe(false)
+    expect(reg.antigravity?.enabled).toBe(true)
+    expect(reg.antigravity?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
+    expect(reg.cursor?.enabled).toBe(true)
+    expect(reg.cursor?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
 
     const launch = buildAcpLaunchCommand(reg.antigravity!, makeJob())
     expect(launch.argv[0]).toBe(path.join(os.homedir(), ".local/opt/agy-acp/current/agy_acp_server.par"))
@@ -382,6 +384,35 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     await waitFor(() => {
       fbEnded += runner.drainEnded().length
       return fbEnded >= 2 ? true : null
+    })
+
+    // When all 4 runners are enabled, antigravity and cursor instances route directly
+    const allEnabled = new ACPRunner({
+      name: "acp",
+      logDir: path.join(dir, "logs-all4"),
+      baseEnv: { PATH: process.env.PATH, FAKE_ACP_SID: "acp-all4-1" },
+      registry: {
+        antigravity: { command: ["python3", script], enabled: true },
+        cursor: { command: ["python3", script], enabled: true },
+        claude: { command: ["python3", script], enabled: true },
+        codex: { command: ["python3", script], enabled: true }
+      }
+    })
+    activeRunners.push(allEnabled)
+    const sidAgy = await allEnabled.start(
+      makeJob({ attempt: "build:agy:1", kind: "build", runner: "acp", modelSelection: { instanceId: "antigravity", model: "gemini-4-neon" } }),
+      { externalSessionId: "acp-all4-agy" }
+    )
+    const sidCur = await allEnabled.start(
+      makeJob({ attempt: "gate:cur:1", kind: "gate", runner: "acp", modelSelection: { instanceId: "cursor", model: "gemini-4-neon" } }),
+      { externalSessionId: "acp-all4-cur" }
+    )
+    expect(allEnabled.getSessionMeta(sidAgy)?.runner).toBe("antigravity")
+    expect(allEnabled.getSessionMeta(sidCur)?.runner).toBe("cursor")
+    let all4Ended = 0
+    await waitFor(() => {
+      all4Ended += allEnabled.drainEnded().length
+      return all4Ended >= 2 ? true : null
     })
   })
 

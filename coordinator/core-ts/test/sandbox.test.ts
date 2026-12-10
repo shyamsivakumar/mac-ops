@@ -350,6 +350,9 @@ assert f'(deny file-read-data (subpath {json.dumps(host_home)}) (subpath "/priva
 assert '(deny file-write*)(allow file-write* (literal "/dev/null")' in strict
 assert f'(subpath {json.dumps(os.path.join(builder_home, ".codex"))})' in strict
 assert f'(subpath {json.dumps(os.path.join(host_home, ".codex"))})' not in strict
+for sub in (".codex", ".cursor", ".gemini", ".config", ".cache"):
+    assert f'(subpath {json.dumps(os.path.join(builder_home, sub))})' in strict
+    assert f'(subpath {json.dumps(os.path.join(host_home, sub))})' not in strict
 assert f'(deny file-write* (subpath {json.dumps(wt)})' in strict
 assert '(deny network-outbound (remote ip "*:*"))' in strict
 assert '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote tcp "*:53"))' in strict
