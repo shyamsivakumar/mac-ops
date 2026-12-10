@@ -4,8 +4,9 @@ Conventions for the `mac-ops` `coord` TypeScript harness and supervised repos.
 
 ## Pure Builder + Trusted Committer
 
-- **Pure Builder (`uid=502`):** Builders run in full bypass inside the non-admin `agent-builder` Seatbelt + `pf` sandbox (`scripts/agent-builder-exec`), isolated from Keychain, `~/.ssh`, `.env*`, personal `gh`, and host services.
+- **Pure Builder (`uid=502`):** Builders run in full bypass inside the non-admin `agent-builder` Seatbelt + `pf` sandbox (`scripts/agent-builder-exec`), isolated from Keychain, `~/.ssh`, host `~/Code` `.env*` files, personal `gh`, and host services.
 - **Minimal Prompt:** Builders receive only ticket title/body, [AGENT-RULES.md](../coordinator/config/AGENT-RULES.md), and repo-local `.agents/skills/*/SKILL.md`. No `gh`, PR essays, or self-review ceremony.
+- **Blocked Environment Escape Hatch (`BLOCKED_ENV:`):** If the sandbox, toolchain, or environment is broken and blocks progress, the builder stops without committing and emits `BLOCKED_ENV: <concrete reason>`, opening a `decision_opened` (`Needs-you`) card instead of burning retries.
 - **Trusted Committer (`uid=501`):** The host Coordinator delivers commits via `git bundle` (`--bundle-in`/`--bundle-out`), runs checks on the host, and owns `git push`, PR creation, and merge.
 
 ## Blind Quotes-Only Gate
@@ -15,6 +16,7 @@ Conventions for the `mac-ops` `coord` TypeScript harness and supervised repos.
   2. `git diff`
   3. Verbatim host-run check command, exit code, and stdout/stderr
 - **Zero Builder Prose:** Builder explanations, `Builder check:` claims, and prior-round comments are excluded.
+- **Red Host Check Short-Circuit:** When the host check exits non-zero, `coord tick` skips the LLM gate call and routes directly to the single fix pass (or `decision_opened` after 1 fix round) with the verbatim check output.
 - **Bounded Fix Loop:** On `FAIL`, allow at most 1 fixer pass with raw gate findings; a second failure opens a `decision_opened` (`Needs-you`) card.
 - **UI Visual Gate:** `type:ui` tickets on `uiVisualGate: true` repos require SHA-pinned screenshots (`coord ui-evidence`) and `UI_VISUAL: PASS <head>`.
 
