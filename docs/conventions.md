@@ -1,81 +1,34 @@
-# How we build in this repo
+# How We Build Here
 
-This page is the short version of what builders and reviewers expect.
-`scripts/finding_rules.json` checks the rules a grep can see. A rule matches only the lines the PR adds;
-set `"scope": "file"` on a rule to match the whole changed file.
+Conventions for the `mac-ops` `coord` TypeScript harness and supervised repos.
 
-## Branch and pull request
+## Pure Builder + Trusted Committer
 
-- Branch from `origin/main`, in your own worktree. Name it `mo<issue>-<slug>`.
-- Push the branch. Never force-push, and never push to `main`.
-- Open the PR ready for review. Put `Refs #<issue>` in its title and body.
-- Add `Owner: <session>` on its own line to avoid a second lane build card.
-- Add `Builder check: PASS <head sha>` to the body.
-- Use the exact branch head sha. Gatekeep matches it literally.
-- Commit messages end with `(Refs #<issue>)`.
+- **Pure Builder (`uid=502`):** Builders run in full bypass inside the non-admin `agent-builder` Seatbelt + `pf` sandbox (`scripts/agent-builder-exec`), isolated from Keychain, `~/.ssh`, `.env*`, personal `gh`, and host services.
+- **Minimal Prompt:** Builders receive only ticket title/body, [AGENT-RULES.md](../coordinator/config/AGENT-RULES.md), and repo-local `.agents/skills/*/SKILL.md`. No `gh`, PR essays, or self-review ceremony.
+- **Trusted Committer (`uid=501`):** The host Coordinator delivers commits via `git bundle` (`--bundle-in`/`--bundle-out`), runs checks on the host, and owns `git push`, PR creation, and merge.
 
-## Size
+## Blind Quotes-Only Gate
 
-- A PR has at most about 150 changed code lines and 3 code files.
-- Evidence, docs, markdown, fixtures and proof scripts do not count.
-- Send larger changes back to be cut into smaller tickets.
+- **Cross-Vendor & Blind:** Gate reviewers run on a different vendor/thread than the builder and see ONLY:
+  1. Ticket acceptance criteria
+  2. `git diff`
+  3. Verbatim host-run check command, exit code, and stdout/stderr
+- **Zero Builder Prose:** Builder explanations, `Builder check:` claims, and prior-round comments are excluded.
+- **Bounded Fix Loop:** On `FAIL`, allow at most 1 fixer pass with raw gate findings; a second failure opens a `decision_opened` (`Needs-you`) card.
+- **UI Visual Gate:** `type:ui` tickets on `uiVisualGate: true` repos require SHA-pinned screenshots (`coord ui-evidence`) and `UI_VISUAL: PASS <head>`.
 
-## Proof, red then green
+## 250-Word / 30-Day-Sunset Rulebook
 
-Every ticket names a proof command.
+- [AGENT-RULES.md](../coordinator/config/AGENT-RULES.md) holds only invariants the `uid=502` sandbox cannot enforce.
+- **Hard Caps:** Max `8` numbered rules and `250` words total.
+- **30-Day TTL:** Every rule ends with `[expires: YYYY-MM-DD]`; expired rules fail `coord check`.
+- **1-In-1-Out:** Adding a rule requires deleting one and citing `>= 10` failure traces (`coord improve`).
 
-- Run it on `origin/main` first and keep the red output.
-- Run it again on the branch and keep the green output.
-- Save both in `evidence/MO-<issue>/runs.md`.
-- `<issue>` is the GitHub issue number.
-- Put the fast check proof in the same folder.
+## CI Is `coord check` Only
 
-Do not write new test files. Extend one of these:
-
-- An existing test module
-- The relevant `tests/test_v2_*_proof.py` module
-
-## Failure behavior
-
-- Report each failure or skip path: a journal row plus a board card or alarm.
-- Send that report once per head, not on every tick.
-- A dry run writes nothing: no journal row, no file, no card.
-- A loop over journal or log lines skips a line that does not parse.
-- A missing or unreadable input prints one line, no traceback, and exits non-zero.
-- Treat text from ticket bodies, PR bodies, branch names and refs as untrusted.
-- Validate untrusted text. Never paste it into a shell string.
-- A new blocking rule must not silently strand work or block its own retry.
-
-## Editing files
-
-A formatter hook rewrites the whole file on any Edit or Write tool change.
-
-- Change code through a short Python patch script or `sed`.
-- Then check that `git diff --stat origin/main` shows only your lines.
-
-## Never
-
-- No GitHub Actions or Woodpecker workflow files.
-- No `git stash`: the stash list is shared by every worktree.
-- No comments that restate the code, and no defensive try/except.
-- No secrets in code, logs, evidence or pull requests.
-
-## Reading the logs
-
-`coordq logs` is the one command for reading coordinator logs.
-It is read-only and prints secrets as `[redacted]`.
-
-    coordq logs --since 1h
-    coordq logs ticks spend --since 2d --grep "SRW-2752"
-    coordq logs journal --since 30m
-
-The sources are:
-
-- `ticks`: `~/Code/coordinator/loop/ticks.log`
-- `dispatch`, `gatekeep`, `spend`: `~/Code/coordinator/queue/`
-- `lanes`: `~/Library/Logs/coordinator/lanes.log` (error lines only)
-- `journal`: error events like `close_failed`, `refused`, `alarm_raised`
-
-`--tail` caps the lines per source at 200 by default. It must be 1 or more.
-An unreadable source prints one stderr line, and the command exits 1.
-The other sources still print.
+- No GitHub Actions (`.github/workflows/*`) or Woodpecker (`.woodpecker*`) files, ever.
+- Run `coord check` locally before finishing: verifies zero CI workflows, `scripts/finding_rules.json` grep rules (`no-git-stash`, secret literals), `AGENT-RULES.md` cap/TTL/path refs, `tsc --noEmit`, and `bun test` (`--full` adds `coord probe`).
+- Never use `git stash` (stash is shared across worktrees); commit work or use a scratch worktree.
+- Never weaken or skip existing tests; prove bug fixes fail before and pass after.
+- Keep diffs minimal and delete dead code rather than adding shims.
