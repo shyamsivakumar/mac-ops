@@ -97,22 +97,13 @@
   ],
   "review": [
     {
-      "id": "opus-sub",
+      "id": "sol-sub",
       "runner": "t3",
       "selection": {
-        "instanceId": "claudeAgent",
-        "model": "claude-opus-5-5"
+        "instanceId": "codex",
+        "model": "gpt-6.2-sol"
       },
-      "vendor": "anthropic"
-    },
-    {
-      "id": "opus-api",
-      "runner": "t3",
-      "selection": {
-        "instanceId": "anthropic-api",
-        "model": "anthropic/claude-opus-5-5"
-      },
-      "vendor": "anthropic"
+      "vendor": "openai"
     }
   ],
   "panel": [
