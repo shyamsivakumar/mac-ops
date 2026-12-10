@@ -7,7 +7,7 @@
     "gen": "bun run scripts/gen-schema.ts",
     "typecheck": "bun run tsc --noEmit",
     "test": "bun test",
-    "build": "bun build --compile src/cli.ts --outfile dist/coord"
+    "build": "bun build --compile --minify src/cli.ts --outfile dist/coord"
   },
   "dependencies": {
     "effect": "^4.2.1"

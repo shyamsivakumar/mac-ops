@@ -1,9 +1,9 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, isPidAlive as defaultIsPidAlive } from "./acp"
 import { state as foldJournalState } from "./journal_views"
 import { DEFAULT_MODELS, fold as foldRoute, identity, isRetiredMorph, LISTS, vendorOf, type ModelEntry, type RouteState } from "./route"
-import { asFinite, asPosInt, isRecord, sOpt, splitLines, type UnknownRecord } from "./util"
+import { asFinite, asPosInt, errMsg, isRecord, listJournalFilesSync, pushAll, sOpt, splitLines, type UnknownRecord } from "./util"
 
 export const HUMAN_DECISION_FENCE: ReadonlySet<string> = new Set([
   "merge_hold", "merge_authority", "accept_plan", "accept_gap", "round_cap",
@@ -50,9 +50,7 @@ export const MEDIC_RULES: ReadonlyArray<MedicRule> = [
 const HEAL_KINDS: ReadonlySet<string> = new Set<MedicHealKind>(["swap_model", "resume_checkpoint", "pause_checkpoint", "reap_and_relaunch", "diagnose_readonly", "ask_human"])
 const FAILED_OUTCOMES = new Set(["failed", "refused", "timed_out", "load_timeout", "lost", "cut"])
 const SILENT_MS = 600_000
-
-const matchStr = (actual: string | null | undefined, spec: string | ReadonlyArray<string>): boolean =>
-  typeof actual === "string" && (typeof spec === "string" ? actual === spec : spec.includes(actual))
+const matchStr = (actual: string | null | undefined, spec: string | ReadonlyArray<string>): boolean => typeof actual === "string" && (typeof spec === "string" ? actual === spec : spec.includes(actual))
 
 function matchesCondition(obs: MedicObservation, m: MedicRuleMatch): boolean {
   if (m.anyOf && m.anyOf.length > 0 && !m.anyOf.some((sub) => matchesCondition(obs, sub))) return false
@@ -61,10 +59,7 @@ function matchesCondition(obs: MedicObservation, m: MedicRuleMatch): boolean {
     const cat = obs.decisionCategory?.trim()
     if (!cat || !(m.decisionCategories instanceof Set ? m.decisionCategories.has(cat) : Array.from(m.decisionCategories).includes(cat))) return false
   }
-  if (m.failurePattern !== undefined) {
-    const text = [obs.failureCode ?? "", obs.failureMessage ?? ""].filter(Boolean).join(" ")
-    if (!text || !m.failurePattern.test(text)) return false
-  }
+  if (m.failurePattern !== undefined) { const text = [obs.failureCode ?? "", obs.failureMessage ?? ""].filter(Boolean).join(" "); if (!text || !m.failurePattern.test(text)) return false }
   if (m.quietAtLeastMs !== undefined && obs.quietMs < m.quietAtLeastMs) return false
   if (m.pausedBy !== undefined && !matchStr(obs.pausedBy, m.pausedBy)) return false
   if (m.hasCheckpoint !== undefined && Boolean(obs.hasCheckpoint) !== m.hasCheckpoint) return false
@@ -90,8 +85,7 @@ export function diagnoseObservation(obs: MedicObservation, opts?: DiagnoseOption
   }
   const ask = (reason: string): MedicDiagnosis => ({ targetId: obs.targetId, matched: true, action: "ask_human", rule, heal: "ask_human", ask: rule.ask, waitRemainingMs: 0, reason })
   if (rule.heals.length === 0) return ask("human_decision_required")
-  const recentHeals = (opts?.history ?? []).filter((h) => h.targetId === obs.targetId && nowMs - h.tsMs < windowMs && h.heal && h.heal !== "ask_human").length
-  if (recentHeals >= maxHeals) return ask("heal_budget_exhausted")
+  if ((opts?.history ?? []).filter((h) => h.targetId === obs.targetId && nowMs - h.tsMs < windowMs && h.heal && h.heal !== "ask_human").length >= maxHeals) return ask("heal_budget_exhausted")
   const tried = collectTriedHeals(obs, rule, opts, nowMs, windowMs), nextHeal = rule.heals.find((h) => !tried.has(h)) ?? null
   if (!nextHeal) return ask("heals_exhausted")
   return nextHeal === "ask_human" ? ask("rule_escalated_to_human") : { targetId: obs.targetId, matched: true, action: "heal", rule, heal: nextHeal, ask: null, waitRemainingMs: 0, reason: "matched" }
@@ -113,9 +107,7 @@ export function pickHealerModel(routeState: Pick<RouteState, "limits" | "now"> &
     const ident = identity(entry.selection)
     if (!ident || seen.has(ident) || isRetiredMorph(entry.selection)) continue
     seen.add(ident)
-    if (![ident, String(entry.selection.instanceId), String(entry.vendor)].some((k) => { const lim = routeState.limits[k]; return Boolean(lim && lim.until > now) })) {
-      candidates.push({ entry, idx: candidates.length })
-    }
+    if (![ident, String(entry.selection.instanceId), String(entry.vendor)].some((k) => { const lim = routeState.limits[k]; return Boolean(lim && lim.until > now) })) candidates.push({ entry, idx: candidates.length })
   }
   if (candidates.length === 0) return null
   const fp = sOpt(opts?.failedProvider)?.toLowerCase() ?? null, fv = sOpt(opts?.failedVendor)?.toLowerCase() ?? null
@@ -135,8 +127,7 @@ const cleanText = (v: unknown, maxLen = 400): string => String(v ?? "").replace(
 function parseHealerJson(raw: string): Omit<ReadOnlyHealerResult, "ok"> | null {
   const candidates: Array<string> = [raw.trim()], fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(raw)
   if (fence?.[1]) candidates.unshift(fence[1].trim())
-  const start = raw.indexOf("{"), end = raw.lastIndexOf("}")
-  if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1))
+  const start = raw.indexOf("{"), end = raw.lastIndexOf("}"); if (start >= 0 && end > start) candidates.push(raw.slice(start, end + 1))
   for (const cand of candidates) {
     try {
       const obj = JSON.parse(cand); if (!isRecord(obj)) continue
@@ -144,7 +135,7 @@ function parseHealerJson(raw: string): Omit<ReadOnlyHealerResult, "ok"> | null {
       if (!diagnosis || !rootCause || !heal || !HEAL_KINDS.has(heal) || conf === null || conf < 0 || conf > 1) continue
       const humanAction = sOpt(obj.humanAction) ?? undefined
       return { diagnosis, rootCause, recommendedHeal: heal as MedicHealKind, confidence: conf, ...(humanAction ? { humanAction } : {}) }
-    } catch { /* try next candidate */ }
+    } catch {}
   }
   return null
 }
@@ -159,18 +150,14 @@ export async function runReadOnlyHealer(obs: MedicObservation, model: ModelEntry
       const text = typeof res === "string" ? res : (res.text ?? res.output ?? ""), parsed = parseHealerJson(text)
       if (parsed) return { ok: true, ...parsed }
       lastErr = text.trim() ? "invalid_healer_json" : "empty_healer_response"
-    } catch (err) { lastErr = err instanceof Error ? err.message : String(err) }
+    } catch (err) { lastErr = errMsg(err) }
   }
   return { ok: false, recommendedHeal: "ask_human", parseError: lastErr }
 }
 
 export interface CollectObservationsOptions { readonly events: Iterable<unknown>; readonly supervisorSessions?: unknown; readonly nowMs?: number; readonly lookbackMs?: number; readonly isPidAlive?: (pid: number) => boolean }
-const readSessionMap = (raw: unknown): Record<string, UnknownRecord> => {
-  if (!isRecord(raw)) return {}
-  const src = isRecord(raw.sessions) ? raw.sessions : raw, out: Record<string, UnknownRecord> = {}
-  for (const [k, v] of Object.entries(src)) if (isRecord(v)) out[k] = v
-  return out
-}
+const readSessionMap = (raw: unknown): Record<string, UnknownRecord> => isRecord(raw) ? Object.fromEntries(Object.entries(isRecord(raw.sessions) ? raw.sessions : raw).filter(([, v]) => isRecord(v)) as Array<[string, UnknownRecord]>) : {}
+
 export function collectMedicObservations(opts: CollectObservationsOptions): Array<MedicObservation> {
   const nowMs = opts.nowMs ?? Date.now(), lookbackMs = opts.lookbackMs ?? 86_400_000, checkAlive = opts.isPidAlive ?? defaultIsPidAlive
   const events: Array<unknown> = Array.isArray(opts.events) ? opts.events : Array.from(opts.events)
@@ -223,16 +210,15 @@ export function collectMedicObservations(opts: CollectObservationsOptions): Arra
 
 export interface RunMedicCheckOptions { readonly journalPath?: string; readonly stateDir?: string; readonly models?: Readonly<Record<string, unknown>> | null; readonly dryRun?: boolean; readonly now?: number; readonly lookbackMs?: number; readonly invokeDirect?: InvokeDirectFn; readonly isPidAlive?: (pid: number) => boolean }
 export interface MedicCheckResult { readonly checked: number; readonly soaking: number; readonly heals: number; readonly asks: number; readonly diagnoses: ReadonlyArray<MedicDiagnosis> }
-const readJsonlLines = (filePath: string): Array<unknown> => !existsSync(filePath) ? [] : splitLines(readFileSync(filePath, "utf8")).flatMap((line) => {
-  if (!line.trim()) return []
-  try { return [JSON.parse(line)] } catch { return [] }
-})
+const readJsonlLines = (filePath: string): Array<unknown> => !existsSync(filePath) ? [] : splitLines(readFileSync(filePath, "utf8")).flatMap((line) => { if (!line.trim()) return []; try { return [JSON.parse(line)] } catch { return [] } })
+
 export async function runMedicCheck(opts?: RunMedicCheckOptions): Promise<MedicCheckResult> {
   const nowMs = opts?.now ?? Date.now(), stateDir = opts?.stateDir ?? DEFAULT_STATE_DIR, journalPath = opts?.journalPath ?? DEFAULT_JOURNAL_DIR
-  const events = !existsSync(journalPath) ? [] : (statSync(journalPath).isDirectory() ? readdirSync(journalPath).filter((n) => n.startsWith("events-") && n.endsWith(".jsonl")).sort().map((n) => path.join(journalPath, n)) : [journalPath]).flatMap(readJsonlLines)
+  const events: Array<unknown> = []
+  if (existsSync(journalPath)) for (const fp of statSync(journalPath).isDirectory() ? listJournalFilesSync(journalPath) : [journalPath]) pushAll(events, readJsonlLines(fp))
   const supPath = path.join(stateDir, "acp-supervisor.json"), ledgerPath = path.join(stateDir, "medic-ledger.jsonl")
   let supervisorSessions: Record<string, UnknownRecord> = {}
-  if (existsSync(supPath)) try { supervisorSessions = readSessionMap(JSON.parse(readFileSync(supPath, "utf8"))) } catch { /* ignore malformed */ }
+  if (existsSync(supPath)) try { supervisorSessions = readSessionMap(JSON.parse(readFileSync(supPath, "utf8"))) } catch {}
   const history = readJsonlLines(ledgerPath).filter((r): r is UnknownRecord => isRecord(r) && typeof r.targetId === "string" && asFinite(r.tsMs) !== null).map((r) => ({ targetId: r.targetId as string, ruleId: sOpt(r.ruleId), heal: (sOpt(r.heal) as MedicHealKind | null), tsMs: r.tsMs as number }))
   const observations = collectMedicObservations({ events, supervisorSessions, nowMs, lookbackMs: opts?.lookbackMs, isPidAlive: opts?.isPidAlive })
   const diagnoses = observations.map((obs) => diagnoseObservation(obs, { nowMs, history }))
