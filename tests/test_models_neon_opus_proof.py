@@ -1,11 +1,13 @@
-"""Production model pools: builds and fixes on Neon, every review on Opus 5.5, no Codex (Shyam 2026-12-07)."""
+"""Production model pools: builds and fixes on Neon with no Codex (Shyam 2026-12-07); reviews on Sol only and never an
+API-billed instance until the Claude Max reset around 2026-12-12 (Shyam 2026-12-10)."""
 import json
 import unittest
 from pathlib import Path
 
 MODELS = json.loads((Path(__file__).resolve().parents[1] / "coordinator/models.json").read_text())
 NEON = {"instanceId": "antigravity", "model": "gemini-4-neon"}
-OPUS = {"instanceId": "claudeAgent", "model": "claude-opus-5-5"}
+SOL = {"instanceId": "codex", "model": "gpt-6.2-sol"}
+API_INSTANCES = {"anthropic-api", "openai-api"}
 
 
 class NeonOpusPools(unittest.TestCase):
@@ -15,17 +17,14 @@ class NeonOpusPools(unittest.TestCase):
             for entry in MODELS[task]:
                 self.assertNotEqual(entry["selection"]["instanceId"], "codex", (task, entry))
 
-    def test_reviews_are_opus_5_5_only(self):
-        self.assertEqual(MODELS["review"][0]["selection"], OPUS)
-        for entry in MODELS["review"]:
-            self.assertIn("claude-opus-5-5", entry["selection"]["model"], entry)
+    def test_reviews_are_sol_only(self):
+        self.assertEqual([e["selection"] for e in MODELS["review"]], [SOL])
 
-    def test_no_codex_reviewer_anywhere(self):
+    def test_no_review_or_panel_model_bills_an_api(self):
         for task in ("review", "panel"):
             for entry in MODELS[task]:
-                self.assertNotEqual(entry["selection"]["instanceId"], "codex", (task, entry))
-                self.assertNotIn("gpt-", entry["selection"]["model"], (task, entry))
-
+                self.assertNotIn(entry["selection"]["instanceId"], API_INSTANCES, (task, entry))
+                self.assertNotIn("-api", entry["id"], (task, entry))
 
 if __name__ == "__main__":
     unittest.main()
