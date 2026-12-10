@@ -6,6 +6,7 @@ import path from "node:path"
 
 export const V2_TICK_LABEL = "dev.coordinator.v2.tick"
 export const ACP_SUPERVISOR_LABEL = "dev.coordinator.acp-supervisor"
+export const M1_HEALTH_LABEL = "dev.coordinator.m1-health"
 export type LaunchdLabel = typeof V2_TICK_LABEL | typeof ACP_SUPERVISOR_LABEL
 
 export const DEFAULT_V2_TICK_INTERVAL = 60
@@ -32,6 +33,7 @@ export interface InstallCoordinatorOptions {
   readonly verifyOnly?: boolean
   readonly intervalSeconds?: number
   readonly now?: number
+  readonly reloadLaunchd?: boolean
   readonly runCmd?: RunCmdFn
 }
 
@@ -53,6 +55,7 @@ export interface InstallCoordinatorResult {
   readonly stagedBinary: string
   readonly currentLink: string
   readonly binLink: string
+  readonly m1HealthLink?: string
   readonly receiptPath: string
   readonly plists: ReadonlyArray<string>
   readonly launchctlReloaded: boolean
@@ -222,23 +225,41 @@ const atomicSymlink = async (target: string, dest: string): Promise<void> => {
   }
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/
+
 const verifyInstallation = async (
-  home: string,
+  _home: string,
   expectedPlists: ReadonlyArray<PlistTarget>,
   currentLink: string,
   binLink: string,
-  receiptPath: string
+  receiptPath: string,
+  opts?: {
+    readonly checkLaunchd?: boolean
+    readonly runCmd?: RunCmdFn
+    readonly m1HealthSource?: string | null
+    readonly m1HealthLink?: string
+    readonly m1HealthPlistPath?: string
+  }
 ): Promise<{ readonly verified: boolean; readonly issues: Array<string> }> => {
   const issues: Array<string> = []
 
+  let actualBinarySha256: string | null = null
   const curStat = await lstat(currentLink).catch(() => null)
   if (!curStat?.isSymbolicLink()) {
     issues.push(`missing current symlink: ${currentLink}`)
   } else {
     const raw = await readlink(currentLink).catch(() => "")
     const resolvedCurrent = path.resolve(path.dirname(currentLink), raw)
-    if (!existsSync(path.join(resolvedCurrent, "coord"))) {
+    const coordPath = path.join(resolvedCurrent, "coord")
+    if (!existsSync(coordPath)) {
       issues.push(`current release missing coord binary: ${resolvedCurrent}`)
+    } else {
+      const bytes = await readFile(coordPath).catch(() => null)
+      if (bytes === null) {
+        issues.push(`unreadable coord binary: ${coordPath}`)
+      } else {
+        actualBinarySha256 = crypto.createHash("sha256").update(bytes).digest("hex")
+      }
     }
   }
 
@@ -251,6 +272,30 @@ const verifyInstallation = async (
       issues.push(`unexpected bin symlink target ${raw}`)
     } else if (!existsSync(binLink)) {
       issues.push(`dangling bin symlink: ${binLink}`)
+    }
+  }
+
+  const m1HealthLink = opts?.m1HealthLink
+  const m1HealthSource = opts?.m1HealthSource ?? null
+  const m1HealthPlistExists = Boolean(opts?.m1HealthPlistPath && existsSync(opts.m1HealthPlistPath))
+  if (m1HealthLink) {
+    const m1Stat = await lstat(m1HealthLink).catch(() => null)
+    if (m1HealthSource !== null) {
+      if (!m1Stat?.isSymbolicLink()) {
+        issues.push(`missing emit-m1-health symlink: ${m1HealthLink}`)
+      } else {
+        const raw = await readlink(m1HealthLink).catch(() => "")
+        const resolved = path.resolve(path.dirname(m1HealthLink), raw)
+        if (resolved !== path.resolve(m1HealthSource)) {
+          issues.push(`unexpected emit-m1-health symlink target ${raw}`)
+        } else if (!existsSync(m1HealthLink)) {
+          issues.push(`dangling emit-m1-health symlink: ${m1HealthLink}`)
+        }
+      }
+    } else if (m1Stat?.isSymbolicLink() && !existsSync(m1HealthLink)) {
+      issues.push(`dangling emit-m1-health symlink: ${m1HealthLink}`)
+    } else if (m1HealthPlistExists && !existsSync(m1HealthLink)) {
+      issues.push(`missing emit-m1-health target for ${M1_HEALTH_LABEL}: ${m1HealthLink}`)
     }
   }
 
@@ -272,8 +317,33 @@ const verifyInstallation = async (
       if (parsed.harness !== "v2" || parsed.native !== true) {
         issues.push(`invalid receipt metadata in ${receiptPath}`)
       }
+      const receiptSha = parsed.binary_sha256
+      if (typeof receiptSha !== "string" || !HEX64_RE.test(receiptSha)) {
+        issues.push(`missing or invalid binary_sha256 in ${receiptPath}`)
+      } else if (actualBinarySha256 !== null && receiptSha !== actualBinarySha256) {
+        issues.push(`binary_sha256 mismatch: receipt=${receiptSha} actual=${actualBinarySha256}`)
+      }
     } catch {
       issues.push(`malformed JSON receipt: ${receiptPath}`)
+    }
+  }
+
+  if (opts?.checkLaunchd) {
+    const runCmd = opts.runCmd ?? defaultRunCmd
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501
+    for (const pl of expectedPlists) {
+      const target = `gui/${uid}/${pl.label}`
+      const res = await runCmd(["launchctl", "print", target])
+      if (res.code !== 0) {
+        issues.push(`launchd job not loaded: ${target} (exit ${res.code})`)
+      }
+    }
+    if (m1HealthPlistExists) {
+      const target = `gui/${uid}/${M1_HEALTH_LABEL}`
+      const res = await runCmd(["launchctl", "print", target])
+      if (res.code !== 0) {
+        issues.push(`launchd job not loaded: ${target} (exit ${res.code})`)
+      }
     }
   }
 
@@ -299,7 +369,7 @@ export async function waitForLaunchdRelease(
 }
 
 export async function reloadLaunchdJob(
-  label: LaunchdLabel,
+  label: string,
   plistPath: string,
   uid: number,
   runCmd: RunCmdFn,
@@ -308,12 +378,18 @@ export async function reloadLaunchdJob(
   const target = `gui/${uid}/${label}`
   const domain = `gui/${uid}`
   await runCmd(["launchctl", "bootout", target])
-  await waitForLaunchdRelease(target, runCmd, opts)
+  const released = await waitForLaunchdRelease(target, runCmd, opts)
+  if (!released) {
+    throw new Error(`launchctl bootout ${label} did not release within timeout`)
+  }
   let res = await runCmd(["launchctl", "bootstrap", domain, plistPath])
   const errText = (res.stderr || res.stdout).trim()
   if (res.code !== 0 && (res.code === 5 || errText.toLowerCase().includes("already in progress"))) {
     await sleepMs(opts?.retryDelayMs ?? 500)
-    await waitForLaunchdRelease(target, runCmd, { timeoutMs: 2_000, pollMs: opts?.pollMs ?? 200 })
+    const retryReleased = await waitForLaunchdRelease(target, runCmd, { timeoutMs: 2_000, pollMs: opts?.pollMs ?? 200 })
+    if (!retryReleased) {
+      throw new Error(`launchctl bootout ${label} did not release within timeout`)
+    }
     res = await runCmd(["launchctl", "bootstrap", domain, plistPath])
   }
   if (res.code !== 0) {
@@ -334,7 +410,11 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
   const releasesDir = path.join(libDir, "releases")
   const currentLink = path.join(libDir, "current")
   const binLink = path.join(home, ".local", "bin", "coord")
+  const m1HealthSource = path.join(checkout, "scripts", "emit_m1_health.py")
+  const m1HealthLink = path.join(home, ".local", "bin", "emit-m1-health")
+  const hasM1HealthScript = (await stat(m1HealthSource).catch(() => null))?.isFile() ?? false
   const launchAgentsDir = path.join(home, "Library", "LaunchAgents")
+  const m1HealthPlistPath = path.join(launchAgentsDir, `${M1_HEALTH_LABEL}.plist`)
   const logsDir = path.join(home, "Library", "Logs", "coordinator")
   const receiptPath = path.join(home, ".local", "state", "mac-ops", RECEIPT_FILENAME)
 
@@ -352,7 +432,14 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
   ]
 
   if (verifyOnly) {
-    const v = await verifyInstallation(home, plists, currentLink, binLink, receiptPath)
+    const checkLaunchd = shouldReloadLaunchd(home, false, false) || Boolean(opts.runCmd)
+    const v = await verifyInstallation(home, plists, currentLink, binLink, receiptPath, {
+      checkLaunchd,
+      runCmd: opts.runCmd,
+      m1HealthSource: hasM1HealthScript ? m1HealthSource : null,
+      m1HealthLink,
+      m1HealthPlistPath
+    })
     return {
       ok: v.verified,
       dryRun: false,
@@ -365,6 +452,7 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
       stagedBinary: "",
       currentLink,
       binLink,
+      ...(hasM1HealthScript ? { m1HealthLink } : {}),
       receiptPath,
       plists: plists.map((p) => p.path),
       launchctlReloaded: false,
@@ -410,6 +498,7 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
       stagedBinary,
       currentLink,
       binLink,
+      ...(hasM1HealthScript ? { m1HealthLink } : {}),
       receiptPath,
       plists: plists.map((p) => p.path),
       launchctlReloaded: false,
@@ -418,6 +507,7 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
         stagedBinary,
         currentLink,
         binLink,
+        ...(hasM1HealthScript ? [m1HealthLink] : []),
         ...plists.map((p) => p.path),
         receiptPath
       ]
@@ -426,6 +516,19 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
 
   await mkdir(releasesDir, { recursive: true })
   await mkdir(logsDir, { recursive: true })
+
+  const prevCurrentStat = await lstat(currentLink).catch(() => null)
+  const prevCurrentTarget = prevCurrentStat?.isSymbolicLink()
+    ? await readlink(currentLink).catch(() => null)
+    : null
+  const prevM1HealthStat = await lstat(m1HealthLink).catch(() => null)
+  const prevM1HealthTarget = prevM1HealthStat?.isSymbolicLink()
+    ? await readlink(m1HealthLink).catch(() => null)
+    : null
+  const prevReceiptStat = await lstat(receiptPath).catch(() => null)
+  const prevReceiptRaw = prevReceiptStat?.isFile()
+    ? await readFile(receiptPath).catch(() => null)
+    : null
 
   const stageDir = path.join(releasesDir, `.stage-${crypto.randomUUID().slice(0, 12)}`)
   await mkdir(stageDir, { recursive: true })
@@ -445,6 +548,9 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
   }
 
   await atomicSymlink(binLink, "../lib/coordinator/current/coord")
+  if (hasM1HealthScript) {
+    await atomicSymlink(m1HealthLink, m1HealthSource)
+  }
 
   for (const pl of plists) {
     await atomicWriteFile(pl.path, pl.content, 0o644)
@@ -462,6 +568,7 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
     release_dir: actualReleaseDir,
     staged_binary: path.join(actualReleaseDir, "coord"),
     bin_link: binLink,
+    ...(hasM1HealthScript ? { m1_health_link: m1HealthLink } : {}),
     checkout,
     source_sha: sha,
     binary_sha256: binarySha256,
@@ -472,14 +579,40 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
 
   const reloadedLabels: Array<string> = []
   let launchctlReloaded = false
-  if (shouldReloadLaunchd(home, dryRun, verifyOnly)) {
+  const doReload = !dryRun && !verifyOnly && (opts.reloadLaunchd ?? shouldReloadLaunchd(home, dryRun, verifyOnly))
+  if (doReload) {
     const runCmd = opts.runCmd ?? defaultRunCmd
     const uid = typeof process.getuid === "function" ? process.getuid() : 501
-    for (const pl of plists) {
-      await reloadLaunchdJob(pl.label, pl.path, uid, runCmd)
-      reloadedLabels.push(pl.label)
+    try {
+      for (const pl of plists) {
+        await reloadLaunchdJob(pl.label, pl.path, uid, runCmd)
+        reloadedLabels.push(pl.label)
+      }
+      if (existsSync(m1HealthPlistPath)) {
+        await reloadLaunchdJob(M1_HEALTH_LABEL, m1HealthPlistPath, uid, runCmd)
+        reloadedLabels.push(M1_HEALTH_LABEL)
+      }
+      launchctlReloaded = true
+    } catch (err) {
+      if (prevCurrentTarget !== null) {
+        await atomicSymlink(currentLink, prevCurrentTarget).catch(() => undefined)
+      } else {
+        await unlink(currentLink).catch(() => undefined)
+      }
+      if (hasM1HealthScript) {
+        if (prevM1HealthTarget !== null) {
+          await atomicSymlink(m1HealthLink, prevM1HealthTarget).catch(() => undefined)
+        } else if (!prevM1HealthStat) {
+          await unlink(m1HealthLink).catch(() => undefined)
+        }
+      }
+      if (prevReceiptRaw !== null) {
+        await atomicWriteFile(receiptPath, prevReceiptRaw, 0o600).catch(() => undefined)
+      } else {
+        await unlink(receiptPath).catch(() => undefined)
+      }
+      throw err
     }
-    launchctlReloaded = true
   }
 
   return {
@@ -492,6 +625,7 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
     stagedBinary: path.join(actualReleaseDir, "coord"),
     currentLink,
     binLink,
+    ...(hasM1HealthScript ? { m1HealthLink } : {}),
     receiptPath,
     plists: plists.map((p) => p.path),
     launchctlReloaded,

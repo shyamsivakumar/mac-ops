@@ -617,7 +617,7 @@ export function flushMirrors(): Promise<unknown> {
 
 // ---------- status ----------
 const STATUS_KEY = "coordinator-status";
-const STATUS_BIN = process.env.COORD_STATUS_BIN || path.join(HOME, ".local/bin/status_line.py");
+const COORD_BIN = process.env.COORD_BIN || path.join(HOME, ".local/bin/coord");
 const STATUS_TIMEOUT_MS = posInt(process.env.COORD_STATUS_TIMEOUT_MS, 5000);
 const STATUS_MIN_MS = posInt(process.env.COORD_STATUS_MIN_MS, 60_000);
 const T3MCP_BIN = process.env.COORD_T3MCP_BIN || path.join(HOME, ".local/bin/t3mcp");
@@ -630,8 +630,6 @@ const LIVE_THREADS_ARGS = JSON.stringify({ allProjects: true, limit: 1, statuses
 const CONTINUE_PROMPT = "Continue.", AUTOCONTINUE_ON = process.env.COORD_AUTOCONTINUE !== "0" && process.env.COORD_TICK_RUN !== "1";
 const AUTOCONTINUE_MAX_STALLS = posInt(process.env.COORD_AUTOCONTINUE_MAX_STALLS, 3), AUTOCONTINUE_MAX_TURNS = posInt(process.env.COORD_AUTOCONTINUE_MAX_TURNS, 12);
 const AUTOCONTINUE_LOG = process.env.COORD_AUTOCONTINUE_LOG || path.join(HOME, ".local/state/coordinator/autocontinue.jsonl");
-const DECISION_QUEUE_MOD = process.env.COORD_DECISION_QUEUE_MOD || path.join(HOME, ".local/bin/decision_queue.py");
-const DQ_ENQUEUE_PY = "import importlib.util,json,sys; s=importlib.util.spec_from_file_location('decision_queue',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.enqueue(json.loads(sys.argv[2])),default=str))";
 type StatusSnapshot = { merges: number; open_prs_at_gate: number; round_cap_prs: number; stalled_attempts: number; blocked_providers: number; unreadable_lines: number; oldest_waiting_on_shyam: { id: string; age_minutes: number } | null };
 const nonNegInt = (v: any): number | null => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null);
 const cleanText = (s: string) => s.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
@@ -850,7 +848,10 @@ export default function (pi: any) {
       title: `Auto-continue stuck after ${AUTOCONTINUE_MAX_STALLS} tries without progress: ${work}`,
       default: "hold", deadline: Math.floor(Date.now() / 1000) + 86_400, options: ["Hold and inspect", "Resume auto-continue"],
     };
-    const child = execFile("python3", ["-c", DQ_ENQUEUE_PY, DECISION_QUEUE_MOD, JSON.stringify(item)],
+    const dqBin = process.env.COORD_DECISION_QUEUE_BIN;
+    const child = execFile(
+      dqBin || COORD_BIN,
+      dqBin ? ["enqueue", "--json", JSON.stringify(item)] : ["decision-queue", "enqueue", "--json", JSON.stringify(item)],
       { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
         if (dqChild === child) dqChild = undefined;
         parkInFlight = false;
@@ -943,7 +944,8 @@ export default function (pi: any) {
     statusInFlight = true;
     lastStatusAt = now;
     const gen = statusGen, floorTurnGen = settleGen;
-    const child = execFile(STATUS_BIN, ["--json"], { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
+    const statusBin = process.env.COORD_STATUS_BIN;
+    const child = execFile(statusBin || COORD_BIN, statusBin ? ["--json"] : ["status-line", "--json"], { timeout: STATUS_TIMEOUT_MS, maxBuffer: 64 * 1024 }, (err, stdout) => {
       if (statusChild === child) statusChild = undefined;
       if (closed || gen !== statusGen) return;
       statusInFlight = false;

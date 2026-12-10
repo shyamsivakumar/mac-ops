@@ -252,7 +252,7 @@ def environment(base=None):
 def install():
     """Put the environment in this process, so every test inherits it."""
     os.environ.update(environment())
-    defaults = Path(__file__).resolve().parents[1] / "config" / "tickets.json"
+    defaults = Path(__file__).resolve().parents[1] / "coordinator" / "config" / "tickets.json"
     if defaults.is_file() and "COORDQ_TICKETS_CONFIG" not in os.environ:
         legacy = json.loads(defaults.read_text(encoding="utf-8"))
         legacy.pop("RUNNER_PORT", None)

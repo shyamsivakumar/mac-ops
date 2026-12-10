@@ -15,7 +15,9 @@
         "follow_up": true,
         "delivers": [
           "build",
-          "fix"
+          "fix",
+          "gate",
+          "review"
         ]
       }
     },
@@ -66,14 +68,15 @@
       "mode": "agent-full-access",
       "default_model": "gpt-6.2-sol[high]",
       "auth": "chat-gpt",
-      "enabled": false,
-      "note": "pool-off: Codex is off the routing pool for now",
+      "enabled": true,
       "manifest": {
         "workspace": "local",
         "follow_up": true,
         "delivers": [
           "build",
-          "fix"
+          "fix",
+          "gate",
+          "review"
         ]
       }
     }

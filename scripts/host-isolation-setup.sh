@@ -129,7 +129,7 @@ for d in "${SHYAM_LOCKED_DIRS[@]}"; do
   fi
 done
 
-echo "==> Step 4: Copy read-only agy-acp & install @agentclientprotocol/claude-agent-acp"
+echo "==> Step 4: Copy read-only agy-acp, cursor-agent & agy; install claude-agent-acp and codex-acp"
 AGY_SRC="${SHYAM_HOME}/.local/opt/agy-acp/current"
 AGY_DST="${BUILDER_HOME}/.local/opt/agy-acp/current"
 if [[ -d "$AGY_SRC" ]]; then
@@ -142,6 +142,34 @@ else
   echo "Skipping agy-acp copy (not found at ${AGY_SRC})"
 fi
 
+CURSOR_AGENT_LINK="${SHYAM_HOME}/.local/bin/cursor-agent"
+if [[ -e "$CURSOR_AGENT_LINK" ]]; then
+  CURSOR_AGENT_REAL="$(readlink -f "$CURSOR_AGENT_LINK")"
+  CURSOR_AGENT_DIR="$(dirname "$CURSOR_AGENT_REAL")"
+  CURSOR_DST="${BUILDER_HOME}/.local/opt/cursor-agent/current"
+  if [[ -d "$CURSOR_AGENT_DIR" ]]; then
+    run_cmd mkdir -p "${BUILDER_HOME}/.local/opt/cursor-agent"
+    run_cmd rm -rf "$CURSOR_DST"
+    run_cmd cp -RL "$CURSOR_AGENT_DIR" "$CURSOR_DST"
+    run_cmd chown -R root:wheel "$CURSOR_DST"
+    run_cmd chmod -R a+rX,u-w,go-w "$CURSOR_DST"
+    run_cmd ln -sfn "${CURSOR_DST}/cursor-agent" "${BUILDER_HOME}/.local/bin/cursor-agent"
+    run_cmd chown -h "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin/cursor-agent"
+  fi
+else
+  echo "Skipping cursor-agent copy (not found at ${CURSOR_AGENT_LINK})"
+fi
+
+AGY_CLI_SRC="${SHYAM_HOME}/.local/bin/agy"
+if [[ -f "$AGY_CLI_SRC" ]]; then
+  run_cmd install -d -m 0755 -o root -g wheel "${BUILDER_HOME}/.local/opt/agy"
+  run_cmd install -m 0755 -o root -g wheel "$AGY_CLI_SRC" "${BUILDER_HOME}/.local/opt/agy/agy"
+  run_cmd ln -sfn "${BUILDER_HOME}/.local/opt/agy/agy" "${BUILDER_HOME}/.local/bin/agy"
+  run_cmd chown -h "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin/agy"
+else
+  echo "Skipping agy CLI copy (not found at ${AGY_CLI_SRC})"
+fi
+
 NPM_BIN=""
 for candidate in /opt/homebrew/bin/npm /usr/local/bin/npm "${SHYAM_HOME}/.local/bin/npm"; do
   if [[ -x "$candidate" ]]; then
@@ -152,13 +180,20 @@ done
 if [[ -n "$NPM_BIN" ]]; then
   NODE_DIR="$(dirname "$NPM_BIN")"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp"
+    echo "[dry-run] PATH=${NODE_DIR}:/usr/bin:/bin ${NPM_BIN} install -g --prefix ${BUILDER_HOME}/.local --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code @agentclientprotocol/codex-acp @openai/codex"
   else
-    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp
+    PATH="${NODE_DIR}:/usr/bin:/bin" "$NPM_BIN" install -g --prefix "${BUILDER_HOME}/.local" --no-audit --no-fund @agentclientprotocol/claude-agent-acp @anthropic-ai/claude-code @agentclientprotocol/codex-acp @openai/codex
     chown -R "${BUILDER_USER}:staff" "${BUILDER_HOME}/.local/bin" "${BUILDER_HOME}/.local/lib"
   fi
 else
-  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp install" >&2
+  echo "WARNING: npm not found; skipping @agentclientprotocol/claude-agent-acp, @anthropic-ai/claude-code, @agentclientprotocol/codex-acp, and @openai/codex install" >&2
+fi
+
+BUILDER_KEYCHAIN="${BUILDER_HOME}/Library/Keychains/login.keychain-db"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] ensure empty isolated keychain at ${BUILDER_KEYCHAIN} for ${BUILDER_USER}"
+else
+  sudo -iu "$BUILDER_USER" sh -c "mkdir -p \"\$HOME/Library/Keychains\" && if [ ! -e \"\$HOME/Library/Keychains/login.keychain-db\" ]; then security create-keychain -p \"\" \"\$HOME/Library/Keychains/login.keychain-db\"; fi && security default-keychain -s \"\$HOME/Library/Keychains/login.keychain-db\" && security set-keychain-settings \"\$HOME/Library/Keychains/login.keychain-db\" && security unlock-keychain -p \"\" \"\$HOME/Library/Keychains/login.keychain-db\""
 fi
 
 echo "==> Step 5: Install ${WRAPPER_DST} (root:wheel 0755)"

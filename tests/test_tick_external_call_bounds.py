@@ -2,17 +2,9 @@
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-ROOT = Path(__file__).resolve().parents[1]
-TOOLS = ROOT / "coordinator" / "tools"
-if str(TOOLS) not in sys.path:
-    sys.path.insert(0, str(TOOLS))
-
-import gh_gateway  # noqa: E402
 
 
 class IsolationTests(unittest.TestCase):
@@ -50,8 +42,9 @@ class IsolationTests(unittest.TestCase):
 
     def test_the_gh_usage_log_is_a_temp_file(self):
         live = Path.home() / "Library/Logs/coordinator/gh-usage.jsonl"
-        self.assertNotEqual(gh_gateway.USAGE_LOG, live)
-        self.assertIn("mac-ops-test-", str(gh_gateway.USAGE_LOG))
+        usage_log = Path(os.environ.get("COORDINATOR_GH_USAGE_LOG", ""))
+        self.assertNotEqual(usage_log, live)
+        self.assertIn("mac-ops-test-", str(usage_log))
 
 
 if __name__ == "__main__":

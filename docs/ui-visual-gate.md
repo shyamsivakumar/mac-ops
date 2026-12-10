@@ -1,40 +1,31 @@
 # Layer 3 Multimodal UI Visual Gate (`type:ui`)
 
 This document defines the Layer 3 visual evidence contract for `type:ui` PRs.
-It pairs SHA-pinned screenshot manifests (`scripts/ui_evidence.py`) with an
+It pairs SHA-pinned screenshot manifests (`coord ui-evidence`) with an
 independent multimodal reviewer verdict (`UI_VISUAL: PASS|FAIL <head>`).
 
 ## Flow
 
-1. **Builder capture**: On the PR branch head, the standard web capture step for
+1. **Builder capture & manifest recording**: On the PR branch head, the standard web capture step for
    `type:ui` PRs uses Playwright headless Chromium to capture full-page PNGs
    (default `1280x800` and `390x844`), fail closed on HTTP `>= 400`, record
-   `console_errors` / `page_errors`, and write the SHA-pinned `manifest.json`:
+   `console_errors` / `page_errors`, and record the SHA-pinned `manifest.json`
+   via `coord ui-evidence record`:
 
    ```sh
-   python3 scripts/ui_evidence.py capture \
-     --url http://127.0.0.1:3000/ \
-     --dir evidence/<KEY>/ui \
-     --repo <owner/repo> \
-     --head <40-hex-head>
-   ```
-
-   Optional flags: `--viewports 1280x800,390x844`, `--route /`, `--wait-ms 250`.
-   For pre-captured PNG, JPEG, or WebP files, `record` remains supported:
-
-   ```sh
-   python3 scripts/ui_evidence.py record \
+   coord ui-evidence record \
      --dir evidence/<KEY>/ui \
      --repo <owner/repo> \
      --head <40-hex-head> \
-     --shot home.png:1280x800:/
+     home.png,1280x800,/ \
+     mobile.png,390x844,/
    ```
 
 2. **Manifest verification**: The independent multimodal reviewer first runs
-   `scripts/ui_evidence.py verify` against the target PR head:
+   `coord ui-evidence verify` against the target PR head:
 
    ```sh
-   python3 scripts/ui_evidence.py verify \
+   coord ui-evidence verify \
      --dir evidence/MO-<issue>/ui \
      --repo <owner/repo> \
      --head <40-hex-head>

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   appendFileSync,
   closeSync,
@@ -5,6 +6,7 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   statSync,
@@ -14,8 +16,11 @@ import {
 import os from "node:os"
 import path from "node:path"
 import { Effect, Schema } from "effect"
+import type { AcpDeliveryMeta, AcpDeliveryResult, PreparedAcpWorktree } from "./acp_delivery"
 import { JOURNAL_SCHEMA_VERSION, type JournalEvent } from "./events.generated"
-import { journalTargetFile, validSessionId } from "./shell"
+import { appendEvent } from "./journal"
+import { DEFAULT_BUILDER_HOME, stripSecretEnv } from "./sandbox"
+import { journalTargetFile, validSessionId, type T3Adapter, type T3SessionStatus } from "./shell"
 import { asPosInt, isRecord, normRow, sOpt, type UnknownRecord } from "./util"
 
 export class AcpError extends Schema.TaggedError<AcpError>()("AcpError", {
@@ -53,6 +58,14 @@ export interface AcpJob {
   readonly taskType?: string | null
   readonly task_type?: string | null
   readonly cwd?: string | null
+  readonly base?: string | null
+  readonly branch?: string | null
+  readonly checkout?: string | null
+  readonly allowedPaths?: ReadonlyArray<string> | null
+  readonly uiVisual?: boolean
+  readonly checkpointBundlePath?: string | null
+  readonly resumeFromCheckpointId?: string | null
+  readonly serviceEnv?: Readonly<Record<string, string>> | null
   readonly extra?: UnknownRecord
 }
 
@@ -72,8 +85,8 @@ export interface AcpSessionStatus {
 }
 
 export interface BuildAcpLaunchOptions {
-  readonly sshBin?: string
-  readonly isolateCommand?: (argv: Array<string>, cwd: string) => Array<string>
+  readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>
+  readonly runnerHome?: string
   readonly baseEnv?: Record<string, string | undefined>
   readonly defaultCwd?: string
 }
@@ -82,7 +95,6 @@ export interface AcpLaunchCommand {
   readonly argv: Array<string>
   readonly cwd: string | undefined
   readonly env: Record<string, string>
-  readonly remote: boolean
 }
 
 export interface AcpRunnerOptions {
@@ -90,17 +102,25 @@ export interface AcpRunnerOptions {
   readonly registry?: Readonly<Record<string, AcpRunnerSpec>>
   readonly configPath?: string
   readonly logDir?: string
-  readonly sshBin?: string
   readonly timeoutMs?: number
-  readonly isolateCommand?: (argv: Array<string>, cwd: string) => Array<string>
+  readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>
+  readonly runnerHome?: string
+  readonly killPid?: (pid: number) => Promise<void>
   readonly baseEnv?: Record<string, string | undefined>
+}
+
+export interface AcpWorkspaceHooks {
+  readonly prepare?: (job: AcpJob) => Promise<PreparedAcpWorktree>
+  readonly deliver?: (meta: AcpDeliveryMeta, endedEvent: JournalEvent) => Promise<AcpDeliveryResult>
 }
 
 export interface AcpSupervisorOptions extends AcpRunnerOptions {
   readonly statePath?: string
   readonly stateDir?: string
+  readonly inboxDir?: string
   readonly journalPath?: string
   readonly journalDir?: string
+  readonly workspaceHooks?: AcpWorkspaceHooks
 }
 
 export interface AcpSupervisorServeOptions extends AcpSupervisorOptions {
@@ -109,8 +129,7 @@ export interface AcpSupervisorServeOptions extends AcpSupervisorOptions {
   readonly onPoll?: (events: Array<JournalEvent>) => void
 }
 
-export interface AcpReconcileResult {
-  readonly reattached: Array<string>
+export interface AcpStaleCleanupResult {
   readonly failed: Array<string>
   readonly events: Array<JournalEvent>
 }
@@ -129,17 +148,21 @@ interface SessionRecord {
   readonly model: string | null
   readonly title: string | null
   readonly started_at: number
-  readonly prompt?: string
+  readonly base_sha?: string | null
+  readonly base_branch?: string | null
+  readonly target_branch?: string | null
+  readonly checkout?: string | null
+  readonly allowed_paths?: ReadonlyArray<string> | null
+  readonly ui_visual?: boolean
+  readonly is_gate?: boolean
 }
 
 export const DEFAULT_ACP_CONFIG_PATH = path.resolve(import.meta.dir, "../../config/acp_runners.json")
 export const DEFAULT_LOG_DIR = path.join(os.homedir(), "Library", "Logs", "coordinator", "sessions")
 export const DEFAULT_STATE_DIR = path.join(os.homedir(), ".local", "state", "coordinator")
+export const DEFAULT_INBOX_DIR = path.join(DEFAULT_STATE_DIR, "acp-inbox")
 export const DEFAULT_JOURNAL_DIR = process.env.COORD_JOURNAL_DIR ?? path.join(DEFAULT_STATE_DIR, "journal")
 
-const SENSITIVE_ENV_RE = /(?:API_KEY|TOKEN|SECRET|^ANTHROPIC_|^OPENAI_|^GEMINI_|^GOOGLE_API|^CODEX_API)/i
-const SAFE_HOST_RE = /^[A-Za-z0-9._-]+$/
-const SAFE_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/
 const REVIEW_KINDS = new Set(["gate", "review", "prereview", "vote"])
 const OUTCOMES = new Set(["finished", "failed", "stopped", "refused", "max_tokens"])
 const STOP_OUTCOMES: Readonly<Record<string, string>> = {
@@ -155,29 +178,51 @@ export const DEFAULT_ACP_REGISTRY: Readonly<Record<string, AcpRunnerSpec>> = {
     command: ["~/.local/opt/agy-acp/current/agy_acp_server.par"],
     env: { ANTIGRAVITY_HARNESS_PATH: "~/.local/opt/agy-acp/current/localharness_external" },
     mode: "yolo",
-    default_model: "gemini-4-neon-high"
+    default_model: "gemini-4-neon-high",
+    enabled: true
   },
   claude: {
     command: ["claude-agent-acp"],
     mode: "bypassPermissions",
-    default_model: "opus"
+    default_model: "opus",
+    enabled: true
   },
   cursor: {
     command: ["cursor-agent", "--force", "acp"],
-    default_model: "gemini-4-neon"
+    default_model: "gemini-4-neon",
+    enabled: true
   },
   codex: {
     command: ["codex-acp"],
     mode: "agent-full-access",
     default_model: "gpt-6.2-sol[high]",
-    enabled: false
+    enabled: true
   }
 }
 
-export const expandHome = (value: string): string => {
-  if (value === "~") return os.homedir()
-  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2))
+export const expandHome = (value: string, homeDir: string = os.homedir()): string => {
+  if (value === "~") return homeDir
+  if (value.startsWith("~/")) return path.join(homeDir, value.slice(2))
   return value
+}
+
+export function resolveAcpConfigPath(): string {
+  const envRoot = sOpt(process.env.MAC_OPS_ROOT)
+  if (envRoot) {
+    const candidate = path.join(expandHome(envRoot), "coordinator", "config", "acp_runners.json")
+    if (existsSync(candidate)) return candidate
+  }
+  let cur = path.resolve(process.cwd())
+  while (true) {
+    const candidate = path.join(cur, "coordinator", "config", "acp_runners.json")
+    if (existsSync(candidate)) return candidate
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  const codeCandidate = path.join(os.homedir(), "Code", "mac-ops", "coordinator", "config", "acp_runners.json")
+  if (existsSync(codeCandidate)) return codeCandidate
+  return DEFAULT_ACP_CONFIG_PATH
 }
 
 const isGateJob = (job?: AcpJob | null): boolean => {
@@ -187,15 +232,28 @@ const isGateJob = (job?: AcpJob | null): boolean => {
   return REVIEW_KINDS.has(kind) || taskType === "review"
 }
 
-const isIosJob = (job?: AcpJob | null): boolean => {
-  if (!job) return false
-  const taskType = (sOpt(job.taskType ?? job.task_type) ?? "").toLowerCase()
-  return taskType === "ios" || job.extra?.host === "m1" || job.workspace === "m1"
-}
-
 const jobModel = (job?: AcpJob | null): string | null => {
   const sel = job?.modelSelection ?? job?.model_selection
   return isRecord(sel) ? sOpt(sel.model) : null
+}
+
+const ACP_INSTANCE_ALIASES: Readonly<Record<string, string>> = {
+  claudeagent: "claude",
+  "anthropic-api": "claude",
+  anthropic: "claude",
+  claude: "claude",
+  codex: "codex",
+  "openai-api": "codex",
+  openai: "codex",
+  cursor: "cursor",
+  antigravity: "antigravity"
+}
+
+const normalizeModelInstanceRunner = (instanceId: string | null): string | null => {
+  if (!instanceId) return null
+  const key = instanceId.trim()
+  if (!key) return null
+  return ACP_INSTANCE_ALIASES[key.toLowerCase()] ?? key
 }
 
 const jobModelInstance = (job?: AcpJob | null): string | null => {
@@ -228,8 +286,34 @@ export const isPidAlive = (pid: unknown): pid is number => {
 
 const sleepMs = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function killProcessOrGroup(pid: unknown, exitedPromise?: Promise<number>): Promise<void> {
-  if (!isPidAlive(pid) || pid === process.pid) return
+async function killProcessOrGroup(
+  pid: unknown,
+  exitedPromise?: Promise<number>,
+  killPid?: (pid: number) => Promise<void>,
+  forceCallKillPid = false
+): Promise<void> {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) return
+  if (!isPidAlive(pid) && !(killPid && forceCallKillPid)) return
+
+  if (killPid) {
+    try {
+      await killPid(pid)
+    } catch {
+      // Fall through to wait / local signal fallback if process is still alive.
+    }
+    const deadline = Date.now() + 250
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return
+      if (exitedPromise) {
+        const done = await Promise.race([exitedPromise.then(() => true), sleepMs(20).then(() => false)])
+        if (done) return
+      } else {
+        await sleepMs(20)
+      }
+    }
+    if (!isPidAlive(pid)) return
+  }
+
   for (const [sig, waitMs] of [
     ["SIGTERM", 500],
     ["SIGKILL", 1000]
@@ -240,7 +324,7 @@ async function killProcessOrGroup(pid: unknown, exitedPromise?: Promise<number>)
       process.kill(-pid, sig)
       sentGroup = true
     } catch {
-      // Child may not be a process-group leader (e.g. external pid); fall back to single pid.
+      // Child may not be a process-group leader or owned by another uid; fall back to single pid.
     }
     if (!sentGroup) {
       try {
@@ -267,7 +351,7 @@ export function loadAcpRegistry(
   configPath?: string
 ): Record<string, AcpRunnerSpec> {
   const merged: Record<string, AcpRunnerSpec> = { ...DEFAULT_ACP_REGISTRY }
-  const cfgPath = configPath !== undefined ? expandHome(configPath) : DEFAULT_ACP_CONFIG_PATH
+  const cfgPath = configPath !== undefined ? expandHome(configPath) : resolveAcpConfigPath()
   if (configPath !== undefined || existsSync(cfgPath)) {
     let parsed: unknown
     try {
@@ -297,19 +381,28 @@ export function loadAcpRegistry(
 export function cleanAcpEnv(
   spec: AcpRunnerSpec,
   job?: AcpJob | null,
-  baseEnv: Record<string, string | undefined> = process.env
+  baseEnv: Record<string, string | undefined> = process.env,
+  runnerHome?: string
 ): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const [k, v] of Object.entries(baseEnv)) {
-    if (v === undefined || k === "COORDINATOR_ROLE" || SENSITIVE_ENV_RE.test(k)) continue
-    env[k] = v
-  }
+  const env = stripSecretEnv(baseEnv)
+  delete env.COORDINATOR_ROLE
   if (isRecord(spec.env)) {
+    const specEnvRaw: Record<string, string | undefined> = {}
     for (const [k, v] of Object.entries(spec.env)) {
       if (typeof v !== "string" && typeof v !== "number") continue
-      if (k === "COORDINATOR_ROLE" || SENSITIVE_ENV_RE.test(k)) continue
-      env[k] = expandHome(String(v))
+      if (k === "COORDINATOR_ROLE") continue
+      specEnvRaw[k] = expandHome(String(v), runnerHome)
     }
+    Object.assign(env, stripSecretEnv(specEnvRaw))
+  }
+  if (isRecord(job?.serviceEnv)) {
+    const svcRaw: Record<string, string | undefined> = {}
+    for (const [k, v] of Object.entries(job.serviceEnv)) {
+      if (typeof v !== "string" && typeof v !== "number") continue
+      if (k === "COORDINATOR_ROLE") continue
+      svcRaw[k] = String(v)
+    }
+    Object.assign(env, stripSecretEnv(svcRaw))
   }
   if (isGateJob(job)) {
     env.COORDINATOR_ROLE = "gate"
@@ -322,64 +415,34 @@ export function buildAcpLaunchCommand(
   job?: AcpJob | null,
   opts?: BuildAcpLaunchOptions
 ): AcpLaunchCommand {
+  const effectiveHome = opts?.runnerHome ?? (opts?.isolateCommand ? DEFAULT_BUILDER_HOME : undefined)
   const rawCmd = spec.command
   const cmdParts: Array<string> = Array.isArray(rawCmd)
-    ? rawCmd.map((x) => expandHome(String(x)))
+    ? rawCmd.map((x) => expandHome(String(x), effectiveHome))
     : typeof rawCmd === "string" && rawCmd.trim()
-      ? [expandHome(rawCmd.trim())]
+      ? [expandHome(rawCmd.trim(), effectiveHome)]
       : []
-  const argParts = Array.isArray(spec.args) ? spec.args.map((x) => expandHome(String(x))) : []
+  const argParts = Array.isArray(spec.args) ? spec.args.map((x) => expandHome(String(x), effectiveHome)) : []
   const baseArgv = [...cmdParts, ...argParts]
   if (baseArgv.length === 0) {
     throw new AcpError({ code: "launch_failed", message: "missing ACP runner command" })
   }
 
-  const env = cleanAcpEnv(spec, job, opts?.baseEnv)
-
-  if (isIosJob(job)) {
-    const rawHost = job?.extra?.host
-    const host = typeof rawHost === "string" && rawHost.trim() ? rawHost.trim() : "m1"
-    if (host.startsWith("-") || !SAFE_HOST_RE.test(host)) {
-      throw new AcpError({ code: "invalid_args", message: "invalid ssh host" })
-    }
-    const renvPairs: Array<readonly [string, string]> = []
-    if (isRecord(spec.env)) {
-      for (const [k, v] of Object.entries(spec.env)) {
-        if ((typeof v !== "string" && typeof v !== "number") || SENSITIVE_ENV_RE.test(k) || k === "COORDINATOR_ROLE") continue
-        renvPairs.push([k, expandHome(String(v))])
-      }
-    }
-    if (isGateJob(job)) {
-      renvPairs.push(["COORDINATOR_ROLE", "gate"])
-    }
-    for (const part of baseArgv) {
-      if (!SAFE_ARG_RE.test(part)) {
-        throw new AcpError({ code: "invalid_args", message: "unsafe remote argument" })
-      }
-    }
-    for (const [k, v] of renvPairs) {
-      if (!SAFE_ARG_RE.test(k) || !SAFE_ARG_RE.test(v)) {
-        throw new AcpError({ code: "invalid_args", message: "unsafe remote argument" })
-      }
-    }
-    const renv = renvPairs.map(([k, v]) => `${k}=${v}`)
-    const sshBin = opts?.sshBin ?? "ssh"
-    return {
-      argv: [sshBin, host, ...(renv.length > 0 ? ["env", ...renv] : []), ...baseArgv],
-      cwd: undefined,
-      env,
-      remote: true
-    }
-  }
-
+  const env = cleanAcpEnv(spec, job, opts?.baseEnv, effectiveHome)
   const candidateCwd = jobCwd(job) ?? sOpt(opts?.defaultCwd)
-  const localCwd = candidateCwd && isDir(candidateCwd) ? candidateCwd : undefined
-  const hookCwd = localCwd ?? sOpt(opts?.defaultCwd) ?? process.cwd()
-  const finalArgv = opts?.isolateCommand ? opts.isolateCommand(baseArgv, hookCwd) : baseArgv
-  if (finalArgv.length === 0) {
-    throw new AcpError({ code: "launch_failed", message: "isolated ACP command is empty" })
+
+  if (opts?.isolateCommand) {
+    const work = candidateCwd ?? process.cwd()
+    const finalArgv = opts.isolateCommand(baseArgv, work, job)
+    if (finalArgv.length === 0) {
+      throw new AcpError({ code: "launch_failed", message: "isolated ACP command is empty" })
+    }
+    // sudo/agent-builder-exec fails getcwd inside 0700 host directories; spawn from "/".
+    return { argv: finalArgv, cwd: "/", env }
   }
-  return { argv: finalArgv, cwd: localCwd, env, remote: false }
+
+  const localCwd = candidateCwd && isDir(candidateCwd) ? candidateCwd : undefined
+  return { argv: baseArgv, cwd: localCwd, env }
 }
 
 export function buildJobEndedEvent(input: {
@@ -436,8 +499,9 @@ interface PendingRpc {
 
 type AcpSubprocess = Bun.Subprocess<"pipe", "pipe", "ignore">
 
-class AcpSession {
+export class AcpSession {
   sid: string
+  agentSid: string
   logPath: string | null = null
   readonly runner: string
   readonly proc: AcpSubprocess
@@ -450,14 +514,17 @@ class AcpSession {
   updatedAt = Date.now() / 1000
   ended = false
   stopRequested = false
+  killCalled = false
 
   private readonly chunks: Array<string> = []
   private readonly pendingLogLines: Array<string> = []
   private readonly pending = new Map<number, PendingRpc>()
   private readonly endedOut: Array<JournalEvent>
   private readonly logDir: string
+  private readonly killPid?: (pid: number) => Promise<void>
   private seq = 0
   private promptId: number | null = null
+  private finishPromise: Promise<void> | null = null
   private resolveDone!: () => void
   readonly donePromise: Promise<void>
   readonly readerDone: Promise<void>
@@ -469,15 +536,18 @@ class AcpSession {
     logDir: string,
     job: AcpJob | null,
     cwd: string | null,
-    endedOut: Array<JournalEvent>
+    endedOut: Array<JournalEvent>,
+    killPid?: (pid: number) => Promise<void>
   ) {
     this.sid = sid
+    this.agentSid = sid
     this.runner = runnerName
     this.proc = proc
     this.logDir = logDir
     this.job = job
     this.cwd = cwd
     this.endedOut = endedOut
+    this.killPid = killPid
     if (sid !== "pending") {
       this.logPath = path.join(logDir, `${sid}.log`)
     }
@@ -487,8 +557,9 @@ class AcpSession {
     this.readerDone = this.readStdoutLoop()
   }
 
-  bindSessionId(sid: string): void {
+  bindSessionId(sid: string, agentSid: string = sid): void {
     this.sid = sid
+    this.agentSid = agentSid
     this.logPath = path.join(this.logDir, `${sid}.log`)
     if (this.pendingLogLines.length > 0) {
       mkdirSync(this.logDir, { recursive: true })
@@ -558,12 +629,18 @@ class AcpSession {
       jsonrpc: "2.0",
       id: rid,
       method: "session/prompt",
-      params: { sessionId: this.sid, prompt: [{ type: "text", text }] }
+      params: { sessionId: this.agentSid, prompt: [{ type: "text", text }] }
     })
     return rid
   }
 
-  finish(outcome: string, reason: string | null = null): void {
+  finish(outcome: string, reason: string | null = null): Promise<void> {
+    if (this.finishPromise) return this.finishPromise
+    this.finishPromise = this.doFinish(outcome, reason)
+    return this.finishPromise
+  }
+
+  private async doFinish(outcome: string, reason: string | null): Promise<void> {
     if (this.ended) return
     this.ended = true
     this.settled = true
@@ -572,6 +649,16 @@ class AcpSession {
     this.outcome = outcome
     this.updatedAt = Date.now() / 1000
     const finalText = this.chunks.join("").trim() || null
+    const wasRunning = this.proc.exitCode === null
+    try {
+      this.proc.stdin.end()
+    } catch {
+      // Ignore.
+    }
+    if ((wasRunning || isPidAlive(this.proc.pid)) && !this.killCalled) {
+      this.killCalled = true
+      await killProcessOrGroup(this.proc.pid, this.proc.exited, this.killPid, Boolean(this.killPid && wasRunning))
+    }
     this.endedOut.push(
       buildJobEndedEvent({
         session: this.sid === "pending" ? null : this.sid,
@@ -664,12 +751,12 @@ class AcpSession {
     }
     if (mid === this.promptId) {
       if ("error" in msg) {
-        this.finish("failed", JSON.stringify(msg.error))
+        void this.finish("failed", JSON.stringify(msg.error))
       } else {
         const res = isRecord(msg.result) ? msg.result : {}
         const sr = typeof res.stopReason === "string" ? res.stopReason : ""
         const mapped = STOP_OUTCOMES[sr]
-        this.finish(mapped ?? "failed", mapped ? null : `unexpected stopReason: ${sr}`)
+        void this.finish(mapped ?? "failed", mapped ? null : `unexpected stopReason: ${sr}`)
       }
     }
   }
@@ -725,8 +812,13 @@ class AcpSession {
     const exitErr = new AcpError({ code: "rpc_failed", message: `agent exited (${String(rc)})` })
     for (const waiter of this.pending.values()) waiter.reject(exitErr)
     this.pending.clear()
-    if (!this.ended) {
-      this.finish(this.stopRequested ? "stopped" : "failed", this.stopRequested ? "cancelled" : `agent exited (${String(rc)})`)
+    if (this.finishPromise) {
+      await this.finishPromise
+    } else if (!this.ended) {
+      await this.finish(
+        this.stopRequested ? "stopped" : "failed",
+        this.stopRequested ? "cancelled" : `agent exited (${String(rc)})`
+      )
     }
   }
 }
@@ -735,9 +827,10 @@ export class ACPRunner {
   readonly name: string
   readonly logDir: string
   private readonly registry: Record<string, AcpRunnerSpec>
-  private readonly sshBin: string
   private readonly timeoutMs: number
-  private readonly isolateCommand?: (argv: Array<string>, cwd: string) => Array<string>
+  private readonly isolateCommand?: (argv: Array<string>, cwd: string, job?: AcpJob | null) => Array<string>
+  private readonly runnerHome?: string
+  private readonly killPid?: (pid: number) => Promise<void>
   private readonly baseEnv?: Record<string, string | undefined>
   private readonly sessions = new Map<string, AcpSession>()
   private readonly ended: Array<JournalEvent> = []
@@ -746,9 +839,10 @@ export class ACPRunner {
     this.name = opts?.name ?? "acp"
     this.registry = loadAcpRegistry(opts?.registry, opts?.configPath)
     this.logDir = opts?.logDir ? expandHome(opts.logDir) : DEFAULT_LOG_DIR
-    this.sshBin = opts?.sshBin ?? "ssh"
     this.timeoutMs = Math.max(100, opts?.timeoutMs ?? 30_000)
     this.isolateCommand = opts?.isolateCommand
+    this.runnerHome = opts?.runnerHome
+    this.killPid = opts?.killPid
     this.baseEnv = opts?.baseEnv
   }
 
@@ -771,24 +865,46 @@ export class ACPRunner {
   }
 
   private resolveRunner(job: AcpJob | null, runnerName?: string | null): readonly [string, AcpRunnerSpec] {
-    const candidates = [
+    const rawInstance = jobModelInstance(job)
+    const mappedInstance = normalizeModelInstanceRunner(rawInstance)
+    const explicitCandidates = [
       runnerName,
       job?.runner,
-      isRecord(job?.extra) ? sOpt(job.extra.acp_runner) : null,
-      jobModelInstance(job),
-      this.name
+      isRecord(job?.extra) ? sOpt(job.extra.acp_runner) : null
     ]
-    for (const c of candidates) {
+    for (const c of explicitCandidates) {
       if (typeof c === "string" && c in this.registry) {
-        return [c, this.registry[c]!]
+        const spec = this.registry[c]!
+        if (spec.enabled === false) {
+          throw new AcpError({ code: "runner_disabled", message: `ACP runner is disabled: ${c}` })
+        }
+        return [c, spec]
       }
     }
-    if (job?.runner && job.runner !== "t3" && job.runner !== "acp") {
-      throw new AcpError({ code: "unknown_runner", message: `unknown ACP runner: ${job.runner}` })
+    const explicit = sOpt(runnerName) ?? sOpt(job?.runner)
+    if (explicit && explicit !== "t3" && explicit !== "acp") {
+      throw new AcpError({ code: "unknown_runner", message: `unknown ACP runner: ${explicit}` })
     }
-    const fallbackKey = "antigravity" in this.registry ? "antigravity" : Object.keys(this.registry)[0]
+    for (const c of [mappedInstance, rawInstance, this.name]) {
+      if (typeof c === "string" && c in this.registry) {
+        const spec = this.registry[c]!
+        if (spec.enabled !== false) {
+          return [c, spec]
+        }
+      }
+    }
+    const isEnabled = (key: string): boolean => {
+      const spec = this.registry[key]
+      return Boolean(spec && spec.enabled !== false)
+    }
+    const fallbackKey =
+      isGateJob(job) && isEnabled("codex")
+        ? "codex"
+        : isEnabled("claude")
+          ? "claude"
+          : Object.keys(this.registry).find((k) => isEnabled(k))
     if (!fallbackKey) {
-      throw new AcpError({ code: "unknown_runner", message: "no ACP runners configured" })
+      throw new AcpError({ code: "unknown_runner", message: "no enabled ACP runners configured" })
     }
     return [fallbackKey, this.registry[fallbackKey]!]
   }
@@ -803,15 +919,17 @@ export class ACPRunner {
 
   private async openSession(
     job: AcpJob | null,
-    opts?: { readonly runnerName?: string | null; readonly loadSid?: string | null; readonly cwd?: string | null }
+    opts?: { readonly runnerName?: string | null; readonly externalSessionId?: string | null; readonly cwd?: string | null }
   ): Promise<AcpSession> {
     const [runnerName, spec] = this.resolveRunner(job, opts?.runnerName)
+    const explicitCwd = sOpt(opts?.cwd) ?? jobCwd(job)
     const launch = buildAcpLaunchCommand(spec, job, {
-      sshBin: this.sshBin,
       isolateCommand: this.isolateCommand,
-      baseEnv: this.baseEnv
+      runnerHome: this.runnerHome,
+      baseEnv: this.baseEnv,
+      defaultCwd: explicitCwd ?? process.cwd()
     })
-    const work = sOpt(opts?.cwd) ?? jobCwd(job) ?? launch.cwd ?? process.cwd()
+    const work = explicitCwd ?? (this.isolateCommand ? process.cwd() : launch.cwd) ?? process.cwd()
     mkdirSync(this.logDir, { recursive: true })
 
     let proc: AcpSubprocess
@@ -831,11 +949,10 @@ export class ACPRunner {
       })
     }
 
-    const loadSid = opts?.loadSid ?? null
-    const sess = new AcpSession(loadSid ?? "pending", runnerName, proc, this.logDir, job, work, this.ended)
+    const sess = new AcpSession("pending", runnerName, proc, this.logDir, job, work, this.ended, this.killPid)
 
     try {
-      const init = await sess.rpc(
+      await sess.rpc(
         "initialize",
         {
           protocolVersion: 1,
@@ -843,31 +960,31 @@ export class ACPRunner {
         },
         this.timeoutMs
       )
-      if (loadSid !== null && !(isRecord(init.agentCapabilities) && init.agentCapabilities.loadSession)) {
-        throw new AcpError({ code: "load_unsupported", message: "agent does not support session/load" })
-      }
-      const res = await sess.rpc(
-        loadSid ? "session/load" : "session/new",
-        { cwd: work, mcpServers: [], ...(loadSid ? { sessionId: loadSid } : {}) },
-        this.timeoutMs
-      )
-      const sid = validSessionId(res.sessionId ?? loadSid)
-      if (!sid) {
+      const res = await sess.rpc("session/new", { cwd: work, mcpServers: [] }, this.timeoutMs)
+      const agentSid = validSessionId(res.sessionId)
+      if (!agentSid) {
         throw new AcpError({ code: "missing_thread_id_in_launch_response", message: "missing valid sessionId from ACP agent" })
       }
-      sess.bindSessionId(sid)
+      const externalSid = opts?.externalSessionId ? validSessionId(opts.externalSessionId) : null
+      const sid = externalSid ?? agentSid
+      sess.bindSessionId(sid, agentSid)
       const wantMode = sOpt(spec.mode)
       const modes = isRecord(res.modes) ? res.modes : {}
       if (wantMode && modes.currentModeId !== wantMode) {
         try {
-          await sess.rpc("session/set_mode", { sessionId: sid, modeId: wantMode }, this.timeoutMs)
+          await sess.rpc("session/set_mode", { sessionId: agentSid, modeId: wantMode }, this.timeoutMs)
         } catch (err) {
           if (!(err instanceof AcpError && err.message.includes("-32601"))) throw err
         }
       }
     } catch (err) {
       sess.ended = true
-      await killProcessOrGroup(proc.pid, proc.exited)
+      try {
+        proc.stdin.end()
+      } catch {
+        // Ignore.
+      }
+      await killProcessOrGroup(proc.pid, proc.exited, this.killPid, Boolean(this.killPid))
       await Promise.race([sess.readerDone, sleepMs(500)])
       throw err
     }
@@ -876,34 +993,9 @@ export class ACPRunner {
     return sess
   }
 
-  async start(job: AcpJob): Promise<string> {
-    const loadSid = isRecord(job.extra) ? validSessionId(job.extra.session_id) : null
-    const sess = await this.openSession(job, { loadSid })
+  async start(job: AcpJob, opts?: { readonly externalSessionId?: string | null }): Promise<string> {
+    const sess = await this.openSession(job, { externalSessionId: opts?.externalSessionId })
     sess.sendPrompt(job.brief)
-    return sess.sid
-  }
-
-  startEffect(job: AcpJob): Effect.Effect<string, AcpError> {
-    return Effect.tryPromise({
-      try: () => this.start(job),
-      catch: (e) => (e instanceof AcpError ? e : new AcpError({ code: "launch_failed", message: String(e) }))
-    })
-  }
-
-  async reattach(
-    sessionId: string,
-    opts?: { readonly runnerName?: string | null; readonly cwd?: string | null; readonly prompt?: string | null; readonly job?: AcpJob | null }
-  ): Promise<string> {
-    const sid = validSessionId(sessionId)
-    if (!sid) throw new AcpError({ code: "invalid_session_id", message: "invalid session id" })
-    const sess = await this.openSession(opts?.job ?? null, {
-      runnerName: opts?.runnerName,
-      loadSid: sid,
-      cwd: opts?.cwd
-    })
-    if (opts?.prompt !== undefined && opts.prompt !== null) {
-      sess.sendPrompt(opts.prompt)
-    }
     return sess.sid
   }
 
@@ -936,17 +1028,34 @@ export class ACPRunner {
     sess.stopRequested = true
     if (sess.proc.exitCode === null) {
       try {
-        sess.writeJson({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sess.sid } })
+        sess.writeJson({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: sess.agentSid } })
       } catch {
         // Ignore write failures if process is already exiting.
       }
       await Promise.race([sess.donePromise, sleepMs(500)])
-      await killProcessOrGroup(sess.proc.pid, sess.proc.exited)
+      try {
+        sess.proc.stdin.end()
+      } catch {
+        // Ignore.
+      }
+      if (!sess.killCalled) {
+        sess.killCalled = true
+        await killProcessOrGroup(sess.proc.pid, sess.proc.exited, this.killPid, Boolean(this.killPid))
+      }
       await Promise.race([sess.readerDone, sleepMs(500)])
     } else {
+      try {
+        sess.proc.stdin.end()
+      } catch {
+        // Ignore.
+      }
+      if (this.killPid && !sess.killCalled) {
+        sess.killCalled = true
+        await killProcessOrGroup(sess.proc.pid, sess.proc.exited, this.killPid, true)
+      }
       await Promise.race([sess.readerDone, sleepMs(500)])
     }
-    if (!sess.ended) sess.finish("stopped", "cancelled")
+    await sess.finish("stopped", "cancelled")
     return "stopped"
   }
 
@@ -956,6 +1065,11 @@ export class ACPRunner {
       if (sess.proc.exitCode === null) {
         await this.stop(sid)
       } else {
+        try {
+          sess.proc.stdin.end()
+        } catch {
+          // Ignore.
+        }
         await Promise.race([sess.readerDone, sleepMs(500)])
       }
     }
@@ -991,42 +1105,158 @@ function atomicWriteJsonSync(targetPath: string, payload: UnknownRecord): void {
   }
 }
 
-function appendJournalSync(basePath: string, rows: ReadonlyArray<JournalEvent>): Array<JournalEvent> {
-  const byTarget = new Map<string, Array<string>>()
-  const nowSec = Date.now() / 1000
-  const normalized: Array<JournalEvent> = []
-  for (const raw of rows) {
-    const row = normRow(raw as unknown as UnknownRecord, nowSec, "acp-supervisor") as unknown as JournalEvent
-    normalized.push(row)
-    const ts = typeof row.ts === "number" && Number.isFinite(row.ts) ? row.ts : nowSec
-    const target = journalTargetFile(basePath, ts)
-    const list = byTarget.get(target) ?? []
-    list.push(`${JSON.stringify(row)}\n`)
-    byTarget.set(target, list)
-  }
-  for (const [target, lines] of byTarget.entries()) {
-    mkdirSync(path.dirname(target), { recursive: true })
-    appendFileSync(target, lines.join(""), "utf8")
-  }
-  return normalized
+let inboxSeq = 0
+const nextInboxTs = (): string => {
+  inboxSeq = (inboxSeq + 1) % 10_000
+  return `${Date.now()}-${String(inboxSeq).padStart(4, "0")}`
 }
 
-const jobFromMeta = (sid: string, meta: UnknownRecord): AcpJob => {
-  const runnerName = sOpt(meta.runner) ?? "antigravity"
-  const model = sOpt(meta.model)
-  const cwd = sOpt(meta.cwd)
+const readSupervisorSessions = (statePath: string): Record<string, UnknownRecord> => {
+  if (!existsSync(statePath)) return {}
+  try {
+    const parsed = JSON.parse(readFileSync(statePath, "utf8"))
+    if (!isRecord(parsed) || !isRecord(parsed.sessions)) return {}
+    const out: Record<string, UnknownRecord> = {}
+    for (const [k, v] of Object.entries(parsed.sessions)) {
+      if (isRecord(v)) out[k] = { ...v }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+export function makeAcpAdapter(opts?: {
+  readonly stateDir?: string
+  readonly inboxDir?: string
+  readonly statePath?: string
+  readonly runnerName?: string
+}): T3Adapter {
+  const stateDir = opts?.stateDir ? expandHome(opts.stateDir) : DEFAULT_STATE_DIR
+  const inboxDir = opts?.inboxDir ? expandHome(opts.inboxDir) : path.join(stateDir, "acp-inbox")
+  const statePath = opts?.statePath ? expandHome(opts.statePath) : path.join(stateDir, "acp-supervisor.json")
+  const defaultRunner = sOpt(opts?.runnerName) ?? undefined
+
+  const readStatusMap = (): Record<string, T3SessionStatus> => {
+    const out: Record<string, T3SessionStatus> = {}
+    const live = readSupervisorSessions(statePath)
+    for (const [rawSid, rec] of Object.entries(live)) {
+      const sid = validSessionId(rawSid)
+      if (!sid) continue
+      const pid = typeof rec.pid === "number" ? rec.pid : 0
+      const alive = pid > 1 ? isPidAlive(pid) : true
+      out[sid] = {
+        sessionId: sid,
+        status: alive ? "running" : "dead",
+        active: alive,
+        settled: false,
+        title: sOpt(rec.title) ?? "",
+        projectId: null,
+        updatedAt: typeof rec.started_at === "number" ? rec.started_at : null,
+        runner: sOpt(rec.runner) ?? defaultRunner ?? "acp",
+        isLive: alive
+      }
+    }
+    if (existsSync(inboxDir)) {
+      const files = readdirSync(inboxDir)
+        .filter((f) => f.startsWith("job-") && f.endsWith(".json"))
+        .sort()
+      for (const file of files) {
+        try {
+          const env = JSON.parse(readFileSync(path.join(inboxDir, file), "utf8"))
+          if (!isRecord(env) || env.type !== "start") continue
+          const sid = validSessionId(env.sessionId)
+          if (!sid || sid in out) continue
+          out[sid] = {
+            sessionId: sid,
+            status: "queued",
+            active: true,
+            settled: false,
+            title: sOpt(env.title) ?? "",
+            projectId: null,
+            updatedAt: typeof env.enqueuedAt === "number" ? env.enqueuedAt : null,
+            runner: sOpt(env.runner) ?? defaultRunner ?? "acp",
+            isLive: true
+          }
+        } catch {
+          // Ignore malformed/in-flight envelope.
+        }
+      }
+    }
+    return out
+  }
+
   return {
-    attempt: sOpt(meta.attempt) ?? `reattach:${sid}`,
-    kind: sOpt(meta.kind) ?? "build",
-    title: sOpt(meta.title) ?? sid,
-    brief: "",
-    runner: runnerName,
-    repo: sOpt(meta.repo),
-    ticket: asPosInt(meta.ticket),
-    pr: asPosInt(meta.pr),
-    head: sOpt(meta.head),
-    modelSelection: model ? { instanceId: runnerName, model } : null,
-    extra: cwd ? { cwd } : {}
+    name: "acp",
+    async start(req) {
+      const hash = createHash("sha256").update(req.attempt).digest("hex").slice(0, 16)
+      const sessionId = `acp-${hash}`
+      const safeAttempt =
+        req.attempt
+          .replace(/[^A-Za-z0-9._-]+/g, "_")
+          .replace(/^_+|_+$/g, "")
+          .slice(0, 80) || "job"
+      const reqExtra = req as UnknownRecord
+      const envelope: UnknownRecord = {
+        type: "start",
+        sessionId,
+        attempt: req.attempt,
+        kind: req.kind ?? "build",
+        title: req.title,
+        brief: req.brief,
+        ...(defaultRunner ? { runner: defaultRunner } : {}),
+        repo: req.repo ?? null,
+        ticket: req.ticket ?? null,
+        pr: req.pr ?? null,
+        head: req.head ?? null,
+        cwd: req.cwd ?? null,
+        base: req.base ?? null,
+        branch: req.branch ?? null,
+        checkout: req.checkout ?? null,
+        allowedPaths: req.allowedPaths ? [...req.allowedPaths] : null,
+        uiVisual: Boolean(req.uiVisual),
+        ...(sOpt(reqExtra.checkpointBundlePath) ? { checkpointBundlePath: sOpt(reqExtra.checkpointBundlePath) } : {}),
+        ...(sOpt(reqExtra.resumeFromCheckpointId) ? { resumeFromCheckpointId: sOpt(reqExtra.resumeFromCheckpointId) } : {}),
+        ...(isRecord(reqExtra.serviceEnv) ? { serviceEnv: reqExtra.serviceEnv } : {}),
+        modelSelection: req.modelSelection ?? null,
+        workspaceStrategy: req.workspaceStrategy ?? null,
+        enqueuedAt: Date.now() / 1000
+      }
+      atomicWriteJsonSync(path.join(inboxDir, `job-${safeAttempt}-${nextInboxTs()}.json`), envelope)
+      return sessionId
+    },
+    async list() {
+      return readStatusMap()
+    },
+    async status(sessionId) {
+      const sid = validSessionId(sessionId)
+      if (!sid) throw new Error("invalid session id")
+      const hit = readStatusMap()[sid]
+      if (!hit) throw new Error(`unknown ACP session: ${sid}`)
+      return hit
+    },
+    async send(sessionId, text, requestId) {
+      const sid = validSessionId(sessionId)
+      if (!sid) throw new Error("invalid session id")
+      atomicWriteJsonSync(path.join(inboxDir, `send-${sid}-${nextInboxTs()}.json`), {
+        type: "send",
+        sessionId: sid,
+        text,
+        requestId: requestId ?? null,
+        enqueuedAt: Date.now() / 1000
+      })
+      return requestId ?? "queued"
+    },
+    async stop(sessionId) {
+      const sid = validSessionId(sessionId)
+      if (!sid) throw new Error("invalid session id")
+      atomicWriteJsonSync(path.join(inboxDir, `stop-${sid}-${nextInboxTs()}.json`), {
+        type: "stop",
+        sessionId: sid,
+        enqueuedAt: Date.now() / 1000
+      })
+      return "stopping"
+    }
   }
 }
 
@@ -1036,7 +1266,7 @@ const supervisorFailEvent = (sid: string, meta: UnknownRecord, reason: string): 
     outcome: "failed",
     head: sOpt(meta.head),
     reason,
-    runner: sOpt(meta.runner) ?? "antigravity",
+    runner: sOpt(meta.runner) ?? "claude",
     attempt: sOpt(meta.attempt),
     kind: sOpt(meta.kind),
     repo: sOpt(meta.repo),
@@ -1049,42 +1279,38 @@ const supervisorFailEvent = (sid: string, meta: UnknownRecord, reason: string): 
 export class ACPSupervisor {
   readonly name = "acp-supervisor"
   readonly statePath: string
+  readonly inboxDir: string
   readonly logDir: string
   readonly journalPath: string
   readonly runner: ACPRunner
+  private readonly killPid?: (pid: number) => Promise<void>
+  private readonly workspaceHooks?: AcpWorkspaceHooks
   private readonly records = new Map<string, SessionRecord>()
 
   constructor(opts?: AcpSupervisorOptions) {
     const stateDir = opts?.stateDir ? expandHome(opts.stateDir) : DEFAULT_STATE_DIR
     this.statePath = opts?.statePath ? expandHome(opts.statePath) : path.join(stateDir, "acp-supervisor.json")
+    this.inboxDir = opts?.inboxDir ? expandHome(opts.inboxDir) : path.join(stateDir, "acp-inbox")
     this.logDir = opts?.logDir ? expandHome(opts.logDir) : DEFAULT_LOG_DIR
     const rawJournal = opts?.journalPath ?? opts?.journalDir ?? DEFAULT_JOURNAL_DIR
     this.journalPath = expandHome(rawJournal)
+    this.killPid = opts?.killPid
+    this.workspaceHooks = opts?.workspaceHooks
     this.runner = new ACPRunner({
       name: "acp",
       registry: opts?.registry,
       configPath: opts?.configPath,
       logDir: this.logDir,
-      sshBin: opts?.sshBin,
       timeoutMs: opts?.timeoutMs,
       isolateCommand: opts?.isolateCommand,
+      runnerHome: opts?.runnerHome,
+      killPid: opts?.killPid,
       baseEnv: opts?.baseEnv
     })
   }
 
   loadState(): Record<string, UnknownRecord> {
-    if (!existsSync(this.statePath)) return {}
-    try {
-      const parsed = JSON.parse(readFileSync(this.statePath, "utf8"))
-      if (!isRecord(parsed) || !isRecord(parsed.sessions)) return {}
-      const out: Record<string, UnknownRecord> = {}
-      for (const [k, v] of Object.entries(parsed.sessions)) {
-        if (isRecord(v)) out[k] = { ...v }
-      }
-      return out
-    } catch {
-      return {}
-    }
+    return readSupervisorSessions(this.statePath)
   }
 
   private saveState(): void {
@@ -1098,15 +1324,16 @@ export class ACPSupervisor {
     })
   }
 
-  private recordSession(sid: string, job: AcpJob | null, meta?: UnknownRecord): void {
+  private recordSession(sid: string, job: AcpJob | null, meta?: UnknownRecord & { readonly prepared?: PreparedAcpWorktree }): void {
     const live = this.runner.getSessionMeta(sid)
     const m = meta ?? {}
+    const prep = meta?.prepared
     const cwd = (job ? jobCwd(job) : null) ?? live?.cwd ?? sOpt(m.cwd)
     const model = (job ? jobModel(job) : null) ?? sOpt(m.model)
     const pid = live?.pid ?? asPosInt(m.pid) ?? 0
     this.records.set(sid, {
       session_id: sid,
-      runner: live?.runner ?? job?.runner ?? sOpt(m.runner) ?? "antigravity",
+      runner: live?.runner ?? job?.runner ?? sOpt(m.runner) ?? "claude",
       pid,
       cwd,
       attempt: job?.attempt ?? sOpt(m.attempt),
@@ -1117,13 +1344,38 @@ export class ACPSupervisor {
       head: job?.head ?? sOpt(m.head),
       model,
       title: job?.title ?? sOpt(m.title),
-      started_at: typeof m.started_at === "number" ? m.started_at : Date.now() / 1000
+      started_at: typeof m.started_at === "number" ? m.started_at : Date.now() / 1000,
+      ...(prep ? {
+        base_sha: prep.baseSha,
+        base_branch: prep.baseBranch,
+        target_branch: prep.targetBranch,
+        checkout: prep.checkout,
+        allowed_paths: job?.allowedPaths ?? null,
+        ui_visual: Boolean(job?.uiVisual),
+        is_gate: prep.isGate
+      } : {})
     })
   }
 
-  async start(job: AcpJob): Promise<string> {
-    const sid = await this.runner.start(job)
-    this.recordSession(sid, job)
+  private async appendValidatedEvent(ev: JournalEvent): Promise<JournalEvent> {
+    const ts = typeof ev.ts === "number" && Number.isFinite(ev.ts) ? ev.ts : Date.now() / 1000
+    const target = journalTargetFile(this.journalPath, ts)
+    return Effect.runPromise(appendEvent(target, ev))
+  }
+
+  async start(job: AcpJob, opts?: { readonly externalSessionId?: string | null }): Promise<string> {
+    let effectiveJob = job
+    let prepared: PreparedAcpWorktree | undefined
+    if (this.workspaceHooks?.prepare && sOpt(job.repo)) {
+      prepared = await this.workspaceHooks.prepare(job)
+      effectiveJob = {
+        ...job,
+        cwd: prepared.worktree,
+        brief: `${job.brief}${prepared.promptSuffix}`
+      }
+    }
+    const sid = await this.runner.start(effectiveJob, opts)
+    this.recordSession(sid, effectiveJob, prepared ? { prepared } : undefined)
     this.saveState()
     return sid
   }
@@ -1140,65 +1392,185 @@ export class ACPSupervisor {
     return this.runner.list()
   }
 
-  poll(): Array<JournalEvent> {
+  async poll(): Promise<Array<JournalEvent>> {
     const ended = this.runner.drainEnded()
     if (ended.length === 0) return []
-    const rows = appendJournalSync(this.journalPath, ended)
-    for (const row of rows) {
-      const data = isRecord(row.data) ? row.data : {}
-      const sid = sOpt(data.session) ?? sOpt(row.thread)
+    const rows: Array<JournalEvent> = []
+    for (const ev of ended) {
+      const data = isRecord(ev.data) ? ev.data : {}
+      const sid = sOpt(data.session) ?? sOpt(ev.thread)
+      const rec = sid ? this.records.get(sid) : undefined
+      if (this.workspaceHooks?.deliver && rec?.base_sha && rec.checkout && rec.cwd) {
+        const meta: AcpDeliveryMeta = {
+          sessionId: rec.session_id,
+          runner: rec.runner,
+          attempt: rec.attempt,
+          kind: rec.kind,
+          repo: rec.repo,
+          ticket: rec.ticket,
+          pr: rec.pr,
+          head: rec.head,
+          model: rec.model,
+          title: rec.title,
+          worktree: rec.cwd,
+          checkout: rec.checkout,
+          baseSha: rec.base_sha,
+          baseBranch: rec.base_branch ?? "main",
+          targetBranch: rec.target_branch ?? `acp/${rec.session_id}`,
+          allowedPaths: rec.allowed_paths ?? null,
+          uiVisual: Boolean(rec.ui_visual),
+          isGate: Boolean(rec.is_gate)
+        }
+        try {
+          const delivered = await this.workspaceHooks.deliver(meta, ev)
+          rows.push(await this.appendValidatedEvent(delivered.event))
+          for (const extraEv of delivered.extraEvents) {
+            rows.push(await this.appendValidatedEvent(extraEv))
+          }
+        } catch (err) {
+          const failEv = supervisorFailEvent(
+            rec.session_id,
+            rec as unknown as UnknownRecord,
+            `delivery_error:${err instanceof Error ? err.message : String(err)}`
+          )
+          rows.push(await this.appendValidatedEvent(failEv))
+        }
+      } else {
+        rows.push(await this.appendValidatedEvent(ev))
+      }
       if (sid) this.records.delete(sid)
     }
     this.saveState()
     return rows
   }
 
-  async reconcile(): Promise<AcpReconcileResult> {
+  async failStaleSessions(): Promise<AcpStaleCleanupResult> {
     const saved = this.loadState()
-    const reattached: Array<string> = []
     const failed: Array<string> = []
-    const failRows: Array<JournalEvent> = []
+    const appended: Array<JournalEvent> = []
 
     for (const [sid, meta] of Object.entries(saved)) {
       if (this.runner.hasLiveSession(sid)) continue
       const pid = meta.pid
-      if (!validSessionId(sid) || !isPidAlive(pid)) {
-        failRows.push(supervisorFailEvent(sid, meta, `dead_session (pid ${String(pid)})`))
-        failed.push(sid)
-        continue
+      if (isPidAlive(pid)) {
+        await killProcessOrGroup(pid, undefined, this.killPid, Boolean(this.killPid))
       }
-      try {
-        await this.runner.reattach(sid, {
-          runnerName: sOpt(meta.runner),
-          cwd: sOpt(meta.cwd),
-          prompt: sOpt(meta.prompt),
-          job: jobFromMeta(sid, meta)
-        })
-      } catch (err) {
-        await killProcessOrGroup(pid)
-        failRows.push(supervisorFailEvent(sid, meta, err instanceof Error ? err.message : String(err)))
-        failed.push(sid)
-        continue
-      }
-      const newMeta = this.runner.getSessionMeta(sid)
-      if (newMeta && newMeta.pid !== pid) {
-        await killProcessOrGroup(pid)
-      }
-      this.recordSession(sid, null, meta)
-      reattached.push(sid)
+      const ev = supervisorFailEvent(sid, meta, "supervisor_restarted")
+      appended.push(await this.appendValidatedEvent(ev))
+      failed.push(sid)
     }
 
-    const appended = failRows.length > 0 ? appendJournalSync(this.journalPath, failRows) : []
-    if (Object.keys(saved).length > 0 || existsSync(this.statePath)) {
-      this.saveState()
+    this.records.clear()
+    this.saveState()
+    return { failed, events: appended }
+  }
+
+  async drainInbox(): Promise<Array<JournalEvent>> {
+    if (!existsSync(this.inboxDir)) return []
+    const files = readdirSync(this.inboxDir)
+      .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+      .sort()
+    const emitted: Array<JournalEvent> = []
+
+    for (const name of files) {
+      const srcPath = path.join(this.inboxDir, name)
+      const procPath = path.join(this.inboxDir, `.${name}.processing`)
+      try {
+        renameSync(srcPath, procPath)
+      } catch {
+        continue
+      }
+
+      let envelope: UnknownRecord | null = null
+      try {
+        const parsed = JSON.parse(readFileSync(procPath, "utf8"))
+        if (isRecord(parsed)) envelope = parsed
+      } catch {
+        // Malformed envelope JSON; unlink and skip.
+      } finally {
+        try {
+          unlinkSync(procPath)
+        } catch {
+          // Ignore.
+        }
+      }
+      if (!envelope) continue
+
+      const kind = sOpt(envelope.type)
+      if (kind === "start") {
+        const sid = validSessionId(envelope.sessionId)
+        const job: AcpJob = {
+          attempt: sOpt(envelope.attempt) ?? sid ?? `acp:${Date.now()}`,
+          kind: sOpt(envelope.kind) ?? "build",
+          title: sOpt(envelope.title) ?? sOpt(envelope.attempt) ?? "acp job",
+          brief: typeof envelope.brief === "string" ? envelope.brief : "",
+          runner: sOpt(envelope.runner) ?? undefined,
+          repo: sOpt(envelope.repo),
+          ticket: asPosInt(envelope.ticket),
+          pr: asPosInt(envelope.pr),
+          head: sOpt(envelope.head),
+          cwd: sOpt(envelope.cwd),
+          base: sOpt(envelope.base),
+          branch: sOpt(envelope.branch),
+          checkout: sOpt(envelope.checkout),
+          allowedPaths: Array.isArray(envelope.allowedPaths)
+            ? envelope.allowedPaths.filter((x): x is string => typeof x === "string")
+            : null,
+          uiVisual: Boolean(envelope.uiVisual),
+          checkpointBundlePath: sOpt(envelope.checkpointBundlePath),
+          resumeFromCheckpointId: sOpt(envelope.resumeFromCheckpointId),
+          serviceEnv: isRecord(envelope.serviceEnv) ? (envelope.serviceEnv as Readonly<Record<string, string>>) : null,
+          modelSelection: isRecord(envelope.modelSelection) ? envelope.modelSelection : null
+        }
+        try {
+          await this.start(job, { externalSessionId: sid })
+        } catch (err) {
+          const failEv = buildJobEndedEvent({
+            session: sid,
+            outcome: "failed",
+            head: job.head ?? null,
+            reason: err instanceof Error ? err.message : String(err),
+            runner: job.runner ?? "acp",
+            attempt: job.attempt,
+            kind: job.kind,
+            repo: job.repo ?? null,
+            ticket: job.ticket ?? null,
+            pr: job.pr ?? null,
+            model: jobModel(job),
+            actor: "acp-supervisor"
+          })
+          emitted.push(await this.appendValidatedEvent(failEv))
+        }
+      } else if (kind === "send") {
+        const sid = validSessionId(envelope.sessionId)
+        const text = typeof envelope.text === "string" ? envelope.text : ""
+        const requestId = sOpt(envelope.requestId)
+        if (sid && text) {
+          try {
+            this.send(sid, text, requestId)
+          } catch {
+            // Session may have already exited before send arrived.
+          }
+        }
+      } else if (kind === "stop") {
+        const sid = validSessionId(envelope.sessionId)
+        if (sid) {
+          try {
+            await this.runner.stop(sid)
+          } catch {
+            // Session may have already exited before stop arrived.
+          }
+        }
+      }
     }
-    return { reattached, failed, events: appended }
+
+    return emitted
   }
 
   async stop(sessionId?: string): Promise<string> {
     if (sessionId !== undefined) {
       const res = await this.runner.stop(sessionId)
-      this.poll()
+      await this.poll()
       return res
     }
     const pids = new Set<number>([
@@ -1207,9 +1579,9 @@ export class ACPSupervisor {
     ])
     await this.runner.close()
     for (const pid of pids) {
-      await killProcessOrGroup(pid)
+      await killProcessOrGroup(pid, undefined, this.killPid)
     }
-    this.poll()
+    await this.poll()
     if (this.records.size > 0) {
       this.records.clear()
       this.saveState()
@@ -1218,9 +1590,9 @@ export class ACPSupervisor {
   }
 }
 
-export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Promise<AcpReconcileResult> {
+export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Promise<AcpStaleCleanupResult> {
   const supervisor = new ACPSupervisor(opts)
-  const reconciled = await supervisor.reconcile()
+  const stale = await supervisor.failStaleSessions()
   const intervalMs = Math.max(50, opts?.pollIntervalMs ?? 500)
   let stopping = Boolean(opts?.signal?.aborted)
 
@@ -1233,8 +1605,10 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
 
   try {
     while (!stopping) {
-      const polled = supervisor.poll()
-      if (polled.length > 0) opts?.onPoll?.(polled)
+      const inboxEvents = await supervisor.drainInbox()
+      const polled = await supervisor.poll()
+      const batch = [...inboxEvents, ...polled]
+      if (batch.length > 0) opts?.onPoll?.(batch)
       await new Promise<void>((resolve) => {
         if (stopping) return resolve()
         const timer = setTimeout(() => {
@@ -1253,11 +1627,5 @@ export async function serveAcpSupervisor(opts?: AcpSupervisorServeOptions): Prom
     process.off("SIGTERM", onStop)
     await supervisor.stop()
   }
-  return reconciled
+  return stale
 }
-
-export const serveAcpSupervisorEffect = (opts?: AcpSupervisorServeOptions): Effect.Effect<AcpReconcileResult, AcpError> =>
-  Effect.tryPromise({
-    try: () => serveAcpSupervisor(opts),
-    catch: (e) => (e instanceof AcpError ? e : new AcpError({ code: "supervisor_error", message: String(e) }))
-  })

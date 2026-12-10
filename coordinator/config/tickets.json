@@ -6,27 +6,35 @@
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",
       "uiVisualGate": true,
-      "projectId": "mcp:a187512a-ba4d-430a-826c-e305adc8f72e"
+      "projectId": "mcp:a187512a-ba4d-430a-826c-e305adc8f72e",
+      "runner": "acp"
     },
     "shyamsivakumar/mac-ops": {
       "key": "MO",
       "gateWritesTests": "on",
-    "builtBy": "harness",
+      "builtBy": "harness",
       "build": "here",
       "lanes": 2,
       "proofOnOpen": true,
       "proofRequired": true,
       "checkout": "~/Code/mac-ops",
-      "hotFiles": ["coordinator/v2/tick.py", "coordinator/tools/ticket"],
-      "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33"
+      "hotFiles": [
+        "coordinator/core-ts/src/tick.ts",
+        "coordinator/core-ts/src/ticket.ts"
+      ],
+      "projectId": "mcp:a55b7217-1c6b-462c-806f-81c1b9604f33",
+      "runner": "acp"
     },
     "shyamsivakumar/scrapers": {
       "key": "SCR",
-      "projectId": "mcp:6c792995-7da6-49cf-88ac-53188fb1cfbd"
+      "projectId": "mcp:6c792995-7da6-49cf-88ac-53188fb1cfbd",
+      "runner": "acp"
     },
     "shyamsivakumar/sams-llm-wiki": {
       "key": "LMW",
-      "projectId": "mcp:53d72301-944e-470c-aced-9ecbca84bd8e"
+      "checkout": "~/Code/llmwiki",
+      "projectId": "mcp:53d72301-944e-470c-aced-9ecbca84bd8e",
+      "runner": "acp"
     },
     "shyamsivakumar/scripture-scroll": {
       "platform": "ios",
@@ -48,7 +56,8 @@
     },
     "shyamsivakumar/fantasy-football-toolkit": {
       "key": "FFBT",
-      "projectId": "mcp:81c77e25-64b1-48ee-a4ef-1b9ca2b50407"
+      "projectId": "mcp:81c77e25-64b1-48ee-a4ef-1b9ca2b50407",
+      "runner": "acp"
     },
     "shyamsivakumar/openscan": {
       "platform": "ios",
@@ -128,7 +137,11 @@
   "templateDefaults": {
     "Standing instruction": "I want you to approach this task with such an elite level of efficiency that it would be physically impossible for me to NOT get the absolute best possible result mankind has ever witnessed. This output should literally be the most impressive thing I've ever seen in my life.\nBefore you build, list every open question and assumption in the PR under 'Open questions and assumptions'. Answer each one from the repo, the ticket and the journal until you are 99.9% sure you have enough context. Stop and ask Shyam only for secrets, money, deploys or anything outside the repo. Do not wait on anything else."
   },
-  "openOnlySections": ["Failure behavior", "Empirical proof", "Standing instruction"],
+  "openOnlySections": [
+    "Failure behavior",
+    "Empirical proof",
+    "Standing instruction"
+  ],
   "limits": {
     "maxCodeFiles": 3,
     "maxCodeLines": 150

@@ -1,7 +1,7 @@
 import { existsSync, statSync } from "node:fs"
 import path from "node:path"
 import { EVENT_KINDS, JOURNAL_SCHEMA_VERSION } from "./events.generated"
-import { asPosInt, HEAD_RE, isRecord, normRow, REPO_RE, sOpt, type UnknownRecord } from "./util"
+import { asPosInt, HEAD_RE, normRow, REPO_RE, sOpt } from "./util"
 
 export interface PrSnapshot {
   readonly repo: string
@@ -46,8 +46,6 @@ export interface WorktreeDeliveryResult {
 }
 
 const GATE_TAMPERED_EVENT = "gate_tampered" as const
-const REVIEW_KINDS = new Set(["gate", "review", "prereview", "vote"])
-const FIX_KINDS = new Set(["fix", "check", "prereview-fix"])
 const SAFE_REF_RE = /^[A-Za-z0-9._/@^{}~-]+$/
 const FORBIDDEN_WORKFLOW_RE = /^(?:\.github\/workflows\/|\.woodpecker(?:\/|$)|\.woodpecker\.ya?ml$)/
 
@@ -144,94 +142,6 @@ export function checkGateTamper(
   }
 }
 
-const findRepoEntry = (repos: UnknownRecord, repo: string): UnknownRecord | null => {
-  if (isRecord(repos[repo])) return repos[repo]
-  const shortName = repo.includes("/") ? repo.split("/")[1] : null
-  if (shortName && isRecord(repos[shortName])) return repos[shortName]
-  if (!repo.includes("/")) {
-    const qualified = `shyamsivakumar/${repo}`
-    if (isRecord(repos[qualified])) return repos[qualified]
-  }
-  return null
-}
-
-const modelListForKind = (kindNorm: string): "review" | "fix" | "panel" | "build" => {
-  if (REVIEW_KINDS.has(kindNorm)) return "review"
-  if (FIX_KINDS.has(kindNorm)) return "fix"
-  if (kindNorm === "panel") return "panel"
-  return "build"
-}
-
-export function resolveRepoRunner(
-  config: unknown,
-  models: unknown,
-  repo: string | null | undefined,
-  kind?: string | null,
-  opts?: { readonly selection?: UnknownRecord | null }
-): string {
-  const kindNorm = (sOpt(kind) ?? "build").toLowerCase()
-  const repoKey = sOpt(repo)
-
-  if (isRecord(config) && isRecord(config.repos) && repoKey) {
-    const repoCfg = findRepoEntry(config.repos, repoKey)
-    if (repoCfg) {
-      const perKind = REVIEW_KINDS.has(kindNorm)
-        ? sOpt(repoCfg.gateRunner) ?? sOpt(repoCfg.gate_runner) ?? sOpt(repoCfg.reviewRunner) ?? sOpt(repoCfg.review_runner)
-        : FIX_KINDS.has(kindNorm)
-          ? sOpt(repoCfg.fixRunner) ?? sOpt(repoCfg.fix_runner)
-          : sOpt(repoCfg.buildRunner) ?? sOpt(repoCfg.build_runner)
-      if (perKind) return perKind
-      const repoRunner = sOpt(repoCfg.runner)
-      if (repoRunner) return repoRunner
-    }
-  }
-
-  if (isRecord(models)) {
-    const listKey = modelListForKind(kindNorm)
-    const lists = [listKey, ...(["build", "fix", "review", "panel"] as const).filter((k) => k !== listKey)]
-
-    if (isRecord(opts?.selection)) {
-      const wantInst = sOpt(opts.selection.instanceId)
-      const wantModel = sOpt(opts.selection.model)
-      if (wantInst && wantModel) {
-        for (const ln of lists) {
-          const entries = models[ln]
-          if (!Array.isArray(entries)) continue
-          for (const entry of entries) {
-            if (!isRecord(entry) || !isRecord(entry.selection)) continue
-            if (entry.selection.instanceId === wantInst && entry.selection.model === wantModel) {
-              const r = sOpt(entry.runner)
-              if (r) return r
-            }
-          }
-        }
-      }
-    }
-
-    const primaryList = models[listKey]
-    if (Array.isArray(primaryList)) {
-      for (const entry of primaryList) {
-        if (!isRecord(entry) || entry.enabled === false) continue
-        const r = sOpt(entry.runner)
-        if (r) return r
-      }
-    } else if (isRecord(primaryList)) {
-      const r = sOpt(primaryList.runner)
-      if (r) return r
-    }
-
-    const topModelRunner = sOpt(models.runner) ?? sOpt(models.default_runner) ?? sOpt(models.defaultRunner)
-    if (topModelRunner) return topModelRunner
-  }
-
-  if (isRecord(config)) {
-    const topCfgRunner = sOpt(config.runner) ?? sOpt(config.defaultRunner) ?? sOpt(config.default_runner)
-    if (topCfgRunner) return topCfgRunner
-  }
-
-  return "t3"
-}
-
 async function runGit(worktree: string, args: ReadonlyArray<string>): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const proc = Bun.spawn(["git", "-C", worktree, ...args], {
     stdout: "pipe",
@@ -242,7 +152,7 @@ async function runGit(worktree: string, args: ReadonlyArray<string>): Promise<{ 
     new Response(proc.stderr).text(),
     proc.exited
   ])
-  return { code, stdout: stdout.trim(), stderr: stderr.trim() }
+  return { code, stdout: stdout.replace(/\r?\n$/, ""), stderr: stderr.trim() }
 }
 
 const matchesAllowedPath = (filePath: string, allowedPaths: ReadonlyArray<string>): boolean => {
@@ -294,7 +204,7 @@ export async function verifyWorktreeDelivery(opts: VerifyWorktreeDeliveryOptions
   }
 
   const insideRes = await runGit(worktree, ["rev-parse", "--is-inside-work-tree"])
-  if (insideRes.code !== 0 || insideRes.stdout !== "true") {
+  if (insideRes.code !== 0 || insideRes.stdout.trim() !== "true") {
     return {
       ok: false,
       worktree,
@@ -310,7 +220,8 @@ export async function verifyWorktreeDelivery(opts: VerifyWorktreeDeliveryOptions
   }
 
   const headRes = await runGit(worktree, ["rev-parse", "--verify", "HEAD"])
-  const head = headRes.code === 0 && HEAD_RE.test(headRes.stdout) ? headRes.stdout : null
+  const headTrimmed = headRes.stdout.trim()
+  const head = headRes.code === 0 && HEAD_RE.test(headTrimmed) ? headTrimmed : null
   if (!head) reasons.push("missing_head")
 
   const statusRes = await runGit(worktree, ["status", "--porcelain"])
@@ -333,7 +244,7 @@ export async function verifyWorktreeDelivery(opts: VerifyWorktreeDeliveryOptions
   if (aheadRes.code !== 0) {
     reasons.push("invalid_base_ref")
   } else {
-    const n = Number.parseInt(aheadRes.stdout, 10)
+    const n = Number.parseInt(aheadRes.stdout.trim(), 10)
     aheadCommits = Number.isInteger(n) && n >= 0 ? n : 0
     if (aheadCommits <= 0) reasons.push("no_commits_ahead")
   }

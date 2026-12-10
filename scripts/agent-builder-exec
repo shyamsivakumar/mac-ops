@@ -1,77 +1,44 @@
 #!/bin/sh
 set -eu
 cd /Users/agent-builder
-
-usage() {
-  echo "Usage: $0 --worktree <path> --scratch <path> [--mkdir-worktree] [--no-checkout-write] [--no-git-exec] -- <cmd> [args...]" >&2
-  exit 2
-}
-
-WORKTREE=""
-SCRATCH=""
-ALLOW_CHECKOUT_WRITE="1"
-ALLOW_GIT_EXEC="1"
-CREATE_WORKTREE="0"
-
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --worktree)
-      [ "$#" -ge 2 ] || usage
-      WORKTREE="$2"
-      shift 2
-      ;;
-    --scratch)
-      [ "$#" -ge 2 ] || usage
-      SCRATCH="$2"
-      shift 2
-      ;;
-    --mkdir-worktree)
-      CREATE_WORKTREE="1"
-      shift
-      ;;
-    --no-checkout-write)
-      ALLOW_CHECKOUT_WRITE="0"
-      shift
-      ;;
-    --no-git-exec)
-      ALLOW_GIT_EXEC="0"
-      shift
-      ;;
-    --)
-      shift
-      break
-      ;;
-    *)
-      usage
-      ;;
-  esac
-done
-
-[ -n "$WORKTREE" ] || usage
-[ -n "$SCRATCH" ] || usage
-[ "$#" -ge 1 ] || usage
-
-exec /usr/bin/python3 -I - "$WORKTREE" "$SCRATCH" "$ALLOW_CHECKOUT_WRITE" "$ALLOW_GIT_EXEC" "$CREATE_WORKTREE" "$@" <<'PYEOF'
+exec /usr/bin/python3 -I -c '
+with open(3, "rb") as _f:
+    _src = _f.read()
+exec(compile(_src, "/usr/local/libexec/agent-builder-exec", "exec"), {"__name__": "__main__"})
+' "$@" 3<<'PYEOF'
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
+import time
 
 WORKTREE_ROOT = "/Users/agent-builder/worktrees"
 SCRATCH_ROOT = "/Users/agent-builder/scratch"
 BUILDER_HOME = "/Users/agent-builder"
 HOST_HOME = "/Users/shyamsivakumar"
+GIT_BIN = "/usr/bin/git"
+PS_BIN = "/bin/ps"
+SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
+DEFAULT_PATH = (
+    "/Users/agent-builder/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+)
+
 SECRET_ENV_RE = re.compile(
     r"(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)",
     re.IGNORECASE,
 )
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+BASE_RE = re.compile(r"^[A-Za-z0-9._/@^{}~-]+$")
+PID_RE = re.compile(r"^[0-9]+$")
 
 
-def validate_canonical_dir(raw_path, root_dir, label, create_if_missing=False):
+def validate_canonical_path(raw_path, root_dir, label):
     if not raw_path or "\x00" in raw_path or not os.path.isabs(raw_path):
         raise ValueError("Invalid %s path: %r" % (label, raw_path))
-    parts = raw_path.split("/")
-    if ".." in parts:
+    if ".." in raw_path.split("/"):
         raise ValueError("%s path must not contain '..': %s" % (label, raw_path))
 
     root_real = os.path.realpath(root_dir)
@@ -92,7 +59,11 @@ def validate_canonical_dir(raw_path, root_dir, label, create_if_missing=False):
         probe = os.path.join(probe, seg)
         if os.path.islink(probe):
             raise ValueError("%s path contains symlink component: %s" % (label, probe))
+    return real
 
+
+def validate_canonical_dir(raw_path, root_dir, label, create_if_missing=False):
+    real = validate_canonical_path(raw_path, root_dir, label)
     if create_if_missing and not os.path.exists(real):
         os.makedirs(real, mode=0o700, exist_ok=True)
     if not os.path.isdir(real):
@@ -100,30 +71,57 @@ def validate_canonical_dir(raw_path, root_dir, label, create_if_missing=False):
     return real
 
 
+def validate_branch(branch):
+    if (
+        not branch
+        or branch.startswith("-")
+        or branch.startswith("/")
+        or branch.endswith("/")
+        or ".." in branch
+        or "//" in branch
+        or not BRANCH_RE.fullmatch(branch)
+    ):
+        raise ValueError("Invalid branch name: %r" % (branch,))
+    return branch
+
+
+def validate_base(base):
+    if not base or base.startswith("-") or ".." in base or not BASE_RE.fullmatch(base):
+        raise ValueError("Invalid bundle base ref: %r" % (base,))
+    return base
+
+
+def validate_pid(pid_raw):
+    if not pid_raw or not PID_RE.fullmatch(pid_raw):
+        raise ValueError("Invalid pid: %r" % (pid_raw,))
+    pid = int(pid_raw)
+    if pid <= 1:
+        raise ValueError("Pid must be > 1: %d" % pid)
+    return pid
+
+
 def lit(p):
     return json.dumps(os.path.realpath(p))
 
 
-def main():
-    if len(sys.argv) < 7:
-        sys.stderr.write("agent-builder-exec: missing arguments\n")
-        return 2
-
-    worktree_raw, scratch_raw, allow_cw_raw, allow_git_raw, create_wt_raw = sys.argv[1:6]
-    cmd = sys.argv[6:]
-
-    try:
-        worktree = validate_canonical_dir(worktree_raw, WORKTREE_ROOT, "worktree", create_if_missing=(create_wt_raw == "1"))
-        scratch = validate_canonical_dir(scratch_raw, SCRATCH_ROOT, "scratch", create_if_missing=True)
-    except ValueError as exc:
-        sys.stderr.write("agent-builder-exec: %s\n" % exc)
-        return 2
-
-    allow_checkout_write = allow_cw_raw == "1"
-    allow_git_exec = allow_git_raw == "1"
-
-    reads = " ".join("(subpath %s)" % lit(p) for p in (BUILDER_HOME, scratch, worktree))
-    writes_list = [scratch, worktree] if allow_checkout_write else [scratch]
+def build_seatbelt_profile(
+    worktree,
+    scratch,
+    allow_checkout_write=True,
+    allow_git_exec=True,
+    host_home=HOST_HOME,
+    builder_home=BUILDER_HOME,
+):
+    cli_state_dirs = [
+        os.path.join(builder_home, d)
+        for d in (".codex", ".cursor", ".gemini", ".config", ".cache")
+    ]
+    reads = " ".join("(subpath %s)" % lit(p) for p in (builder_home, scratch, worktree))
+    writes_list = (
+        [scratch, *cli_state_dirs, worktree]
+        if allow_checkout_write
+        else [scratch, *cli_state_dirs]
+    )
     writes = " ".join("(subpath %s)" % lit(p) for p in writes_list)
     exec_deny = "gh|ssh" if allow_git_exec else "git|gh|ssh"
     checkout_deny = ""
@@ -133,29 +131,318 @@ def main():
             + "\n(deny file-write* (subpath %s))" % lit(worktree)
         )
 
-    profile = (
+    return (
         "(version 1)(allow default)\n"
         '(deny process-exec (regex #"/(%s)(-[^/]*)?$"))\n' % exec_deny
-        + '(deny file-read-data (subpath %s) (subpath "/private/tmp") (subpath "/private/var/folders"))\n' % lit(HOST_HOME)
+        + '(deny file-read-data (subpath %s) (subpath "/private/tmp") (subpath "/private/var/folders"))\n'
+        % lit(host_home)
         + "(allow file-read-data %s)\n" % reads
-        + '(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|gh|\\.aws)(/|$)"))\n'
-        + '(deny file-write*)(allow file-write* (literal "/dev/null") %s)%s' % (writes, checkout_deny)
+        + '(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|\\.config/gh|\\.aws)(/|$)"))\n'
+        + '(deny file-write*)(allow file-write* (literal "/dev/null") %s)%s\n'
+        % (writes, checkout_deny)
+        + '(deny network-outbound (remote ip "*:*"))\n'
+        + '(allow network-outbound (remote tcp "*:443") (remote udp "*:53") (remote tcp "*:53"))'
     )
 
-    clean_env = {k: v for k, v in os.environ.items() if not SECRET_ENV_RE.search(k)}
-    clean_env["HOME"] = BUILDER_HOME
+
+def build_clean_env(environ, scratch, role=None, builder_home=BUILDER_HOME):
+    clean_env = {k: v for k, v in environ.items() if not SECRET_ENV_RE.search(k)}
+    clean_env.pop("COORDINATOR_ROLE", None)
+    if role == "gate":
+        clean_env["COORDINATOR_ROLE"] = "gate"
+    clean_env["HOME"] = builder_home
     clean_env["TMPDIR"] = scratch
+    clean_env["CLAUDE_CODE_TMPDIR"] = scratch
     clean_env.setdefault("LANG", "C")
-    clean_env["PATH"] = (
-        "/Users/agent-builder/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    )
+    clean_env["PATH"] = DEFAULT_PATH
+    return clean_env
 
+
+def parse_args(argv):
+    if "--" in argv:
+        sep = argv.index("--")
+        flag_args = argv[:sep]
+        cmd = argv[sep + 1 :]
+        has_double_dash = True
+    else:
+        flag_args = argv
+        cmd = []
+        has_double_dash = False
+
+    mode = None
+    worktree = None
+    scratch = None
+    mkdir_worktree = False
+    allow_checkout_write = True
+    allow_git_exec = True
+    role = None
+    branch = None
+    bundle_base = None
+    kill_pid = None
+
+    def set_mode(new_mode):
+        nonlocal mode
+        if mode is not None and mode != new_mode:
+            raise ValueError("Modes are mutually exclusive (%s vs %s)" % (mode, new_mode))
+        mode = new_mode
+
+    i = 0
+    while i < len(flag_args):
+        arg = flag_args[i]
+        if arg == "--bundle-in":
+            set_mode("bundle-in")
+            i += 1
+        elif arg == "--bundle-out":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--bundle-out requires <base>")
+            set_mode("bundle-out")
+            bundle_base = flag_args[i + 1]
+            i += 2
+        elif arg == "--kill":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--kill requires <pid>")
+            set_mode("kill")
+            kill_pid = flag_args[i + 1]
+            i += 2
+        elif arg == "--worktree":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--worktree requires <path>")
+            worktree = flag_args[i + 1]
+            i += 2
+        elif arg == "--scratch":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--scratch requires <path>")
+            scratch = flag_args[i + 1]
+            i += 2
+        elif arg == "--mkdir-worktree":
+            mkdir_worktree = True
+            i += 1
+        elif arg == "--no-checkout-write":
+            allow_checkout_write = False
+            i += 1
+        elif arg == "--no-git-exec":
+            allow_git_exec = False
+            i += 1
+        elif arg == "--role":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--role requires <role>")
+            role = flag_args[i + 1]
+            i += 2
+        elif arg == "--branch":
+            if i + 1 >= len(flag_args):
+                raise ValueError("--branch requires <name>")
+            branch = flag_args[i + 1]
+            i += 2
+        else:
+            raise ValueError("Unexpected argument: %s" % arg)
+
+    if mode is None:
+        mode = "exec"
+
+    if mode == "exec":
+        if branch is not None:
+            raise ValueError("--branch is only valid with --bundle-in")
+        if not worktree or not scratch or not has_double_dash or len(cmd) == 0:
+            raise ValueError(
+                "Usage: agent-builder-exec --worktree <p> --scratch <p> "
+                "[--mkdir-worktree] [--no-checkout-write] [--no-git-exec] [--role gate] -- <cmd> [args...]"
+            )
+        if role is not None and role != "gate":
+            raise ValueError("Invalid --role %r (only 'gate' is allowed)" % (role,))
+    elif mode == "bundle-in":
+        if (
+            has_double_dash
+            or scratch is not None
+            or mkdir_worktree
+            or not allow_checkout_write
+            or not allow_git_exec
+            or role is not None
+        ):
+            raise ValueError("Invalid flags for --bundle-in mode")
+        if not worktree:
+            raise ValueError("--bundle-in requires --worktree <p>")
+        if branch is not None:
+            validate_branch(branch)
+    elif mode == "bundle-out":
+        if (
+            has_double_dash
+            or scratch is not None
+            or mkdir_worktree
+            or not allow_checkout_write
+            or not allow_git_exec
+            or role is not None
+            or branch is not None
+        ):
+            raise ValueError("Invalid flags for --bundle-out mode")
+        if not worktree or not bundle_base:
+            raise ValueError("--bundle-out requires <base> --worktree <p>")
+        validate_base(bundle_base)
+    elif mode == "kill":
+        if (
+            has_double_dash
+            or worktree is not None
+            or scratch is not None
+            or mkdir_worktree
+            or not allow_checkout_write
+            or not allow_git_exec
+            or role is not None
+            or branch is not None
+        ):
+            raise ValueError("Invalid flags for --kill mode")
+        validate_pid(kill_pid)
+
+    return {
+        "mode": mode,
+        "worktree": worktree,
+        "scratch": scratch,
+        "mkdir_worktree": mkdir_worktree,
+        "allow_checkout_write": allow_checkout_write,
+        "allow_git_exec": allow_git_exec,
+        "role": role,
+        "branch": branch,
+        "bundle_base": bundle_base,
+        "kill_pid": kill_pid,
+        "cmd": cmd,
+    }
+
+
+def run_exec(opts):
+    worktree = validate_canonical_dir(
+        opts["worktree"], WORKTREE_ROOT, "worktree", create_if_missing=opts["mkdir_worktree"]
+    )
+    scratch = validate_canonical_dir(opts["scratch"], SCRATCH_ROOT, "scratch", create_if_missing=True)
+    profile = build_seatbelt_profile(
+        worktree,
+        scratch,
+        allow_checkout_write=opts["allow_checkout_write"],
+        allow_git_exec=opts["allow_git_exec"],
+    )
+    clean_env = build_clean_env(os.environ, scratch, role=opts["role"])
     os.chdir(worktree)
     os.execve(
-        "/usr/bin/sandbox-exec",
-        ["/usr/bin/sandbox-exec", "-p", profile, "--", *cmd],
+        SANDBOX_EXEC_BIN,
+        [SANDBOX_EXEC_BIN, "-p", profile, "--", *opts["cmd"]],
         clean_env,
     )
+
+
+def run_bundle_in(opts):
+    worktree = validate_canonical_path(opts["worktree"], WORKTREE_ROOT, "worktree")
+    branch = validate_branch(opts["branch"]) if opts["branch"] is not None else None
+
+    os.makedirs(SCRATCH_ROOT, mode=0o700, exist_ok=True)
+    if os.path.islink(SCRATCH_ROOT) or not os.path.isdir(SCRATCH_ROOT):
+        raise ValueError("Scratch root is invalid: %s" % SCRATCH_ROOT)
+
+    bundle_path = os.path.join(SCRATCH_ROOT, ".bundle-%d.bundle" % os.getpid())
+    try:
+        fd = os.open(bundle_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as bf:
+            shutil.copyfileobj(sys.stdin.buffer, bf)
+
+        if os.path.lexists(worktree):
+            if os.path.islink(worktree):
+                raise ValueError("worktree path is a symlink: %s" % worktree)
+            if os.path.isdir(worktree):
+                shutil.rmtree(worktree)
+            else:
+                os.unlink(worktree)
+
+        os.makedirs(os.path.dirname(worktree), mode=0o700, exist_ok=True)
+        subprocess.run([GIT_BIN, "clone", bundle_path, worktree], check=True)
+        if branch is not None:
+            rc = subprocess.run(
+                [GIT_BIN, "-C", worktree, "checkout", branch],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            if rc != 0:
+                subprocess.run([GIT_BIN, "-C", worktree, "checkout", "-B", branch], check=True)
+        subprocess.run([GIT_BIN, "-C", worktree, "config", "user.name", "agent-builder"], check=True)
+        subprocess.run([GIT_BIN, "-C", worktree, "config", "user.email", "agent-builder@local"], check=True)
+        return 0
+    finally:
+        try:
+            os.unlink(bundle_path)
+        except FileNotFoundError:
+            pass
+
+
+def run_bundle_out(opts):
+    base = validate_base(opts["bundle_base"])
+    worktree = validate_canonical_dir(opts["worktree"], WORKTREE_ROOT, "worktree", create_if_missing=False)
+    res = subprocess.run(
+        [GIT_BIN, "-C", worktree, "bundle", "create", "-", "%s..HEAD" % base],
+        stdin=subprocess.DEVNULL,
+    )
+    return res.returncode
+
+
+def _signal_target(pid, sig):
+    try:
+        os.kill(-pid, sig)
+        return True
+    except ProcessLookupError:
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+    except PermissionError:
+        try:
+            os.kill(pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+
+
+def run_kill(opts):
+    pid = validate_pid(opts["kill_pid"])
+    ps = subprocess.run([PS_BIN, "-o", "uid=", "-p", str(pid)], capture_output=True, text=True)
+    uid_out = ps.stdout.strip()
+    if ps.returncode != 0 or not uid_out:
+        return 0
+    if uid_out != str(os.getuid()):
+        sys.stderr.write(
+            "agent-builder-exec: refusing to kill pid %d owned by uid %s\n" % (pid, uid_out)
+        )
+        return 1
+
+    if not _signal_target(pid, signal.SIGTERM):
+        return 0
+
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return 0
+        time.sleep(0.05)
+
+    _signal_target(pid, signal.SIGKILL)
+    return 0
+
+
+def main():
+    try:
+        opts = parse_args(sys.argv[1:])
+        mode = opts["mode"]
+        if mode == "exec":
+            run_exec(opts)
+            return 0
+        if mode == "bundle-in":
+            return run_bundle_in(opts)
+        if mode == "bundle-out":
+            return run_bundle_out(opts)
+        if mode == "kill":
+            return run_kill(opts)
+        raise ValueError("Unsupported mode: %s" % mode)
+    except ValueError as exc:
+        sys.stderr.write("agent-builder-exec: %s\n" % exc)
+        return 2
+    except (subprocess.CalledProcessError, OSError) as exc:
+        sys.stderr.write("agent-builder-exec: %s\n" % exc)
+        return 1
 
 
 if __name__ == "__main__":

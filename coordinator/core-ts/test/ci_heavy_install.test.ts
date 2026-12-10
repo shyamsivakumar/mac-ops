@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { checkFindingRules, checkNoCiWorkflows, runCheckSuite } from "../src/ci"
+import { checkFindingRules, checkNoCiWorkflows, runCheckSuite, verifyReplayScenario } from "../src/ci"
 import {
   admitHeavySlot,
   checkIosLaptopGuard,
@@ -15,6 +16,7 @@ import {
 import {
   ACP_SUPERVISOR_LABEL,
   installCoordinator,
+  M1_HEALTH_LABEL,
   reloadLaunchdJob,
   renderLaunchdPlist,
   shouldReloadLaunchd,
@@ -167,6 +169,66 @@ describe("ci.ts native CI runner", () => {
     const byName = Object.fromEntries(res.checks.map((c) => [c.name, c]))
     expect(byName.isolation_probe?.ok).toBe(false)
     expect(byName.self_healing_evals?.ok).toBe(false)
+  })
+
+  test("verifyReplayScenario passes all 8 scenarios and turns RED when gateDecide always returns PASS", async () => {
+    const scenariosRoot = path.join(repoRoot, "coordinator", "replay", "scenarios")
+    const scenarioDirs = readdirSync(scenariosRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort()
+      .map((name) => path.join(scenariosRoot, name))
+      .filter((dir) => existsSync(path.join(dir, "journal.jsonl")))
+
+    expect(scenarioDirs.length).toBe(8)
+    let totalFlipped = 0
+    for (const dir of scenarioDirs) {
+      const res = await verifyReplayScenario(dir)
+      expect(res.ok).toBe(true)
+      totalFlipped += res.flippedCount
+    }
+    expect(totalFlipped).toBeGreaterThanOrEqual(1)
+
+    const brokenGateRes = await verifyReplayScenario(path.join(scenariosRoot, "gate-pass-flip"), {
+      gateDecide: () => ({ verdict: "PASS", unknown: [], threads: [], rejected: [] })
+    })
+    expect(brokenGateRes.ok).toBe(false)
+    expect(brokenGateRes.detail).toContain("did not invalidate PASS/merge")
+  })
+
+  test("checkFindingRules fails closed on unimplemented check types and detects committed diffs vs origin/main", async () => {
+    const tmp = makeTempDir()
+    const badRules = path.join(tmp, "bad-rules.json")
+    writeFileSync(badRules, JSON.stringify([{ id: "lint-1", check: "lint", message: "unsupported" }]), "utf8")
+    await expect(checkFindingRules(tmp, badRules, [])).rejects.toThrow(/unsupported check lint/)
+
+    const originDir = makeTempDir("coord-origin-")
+    const workDir = makeTempDir("coord-work-")
+    execFileSync("git", ["init", "--bare", originDir])
+    execFileSync("git", ["clone", originDir, workDir])
+    execFileSync("git", ["-C", workDir, "config", "user.name", "Test"])
+    execFileSync("git", ["-C", workDir, "config", "user.email", "test@example.com"])
+    execFileSync("git", ["-C", workDir, "checkout", "-b", "main"])
+    mkdirSync(path.join(workDir, "scripts"), { recursive: true })
+    writeFileSync(path.join(workDir, "scripts", "base.py"), "x = 1\n", "utf8")
+    execFileSync("git", ["-C", workDir, "add", "."])
+    execFileSync("git", ["-C", workDir, "commit", "-m", "base"])
+    execFileSync("git", ["-C", workDir, "push", "-u", "origin", "main"])
+
+    execFileSync("git", ["-C", workDir, "checkout", "-b", "feat-branch"])
+    writeFileSync(path.join(workDir, "scripts", "committed_bad.py"), "items = list(zip(a, b, strict=True))\n", "utf8")
+    execFileSync("git", ["-C", workDir, "add", "scripts/committed_bad.py"])
+    execFileSync("git", ["-C", workDir, "commit", "-m", "add bad zip"])
+
+    const res = await checkFindingRules(workDir, realFindingRules)
+    expect(res.ok).toBe(false)
+    expect(res.violations).toEqual([
+      {
+        ruleId: "zip-strict-py39",
+        path: "scripts/committed_bad.py",
+        message: "zip(strict=...) needs Python 3.10; the fast check runs on 3.9"
+      }
+    ])
   })
 })
 
@@ -506,5 +568,165 @@ describe("install.ts native atomic release installer", () => {
     expect(bootstrapCount).toBe(2)
     expect(calls[0]).toBe("launchctl bootout gui/501/dev.coordinator.acp-supervisor")
     expect(calls[calls.length - 1]).toBe("launchctl bootstrap gui/501 /tmp/dev.coordinator.acp-supervisor.plist")
+  })
+
+  test("reloadLaunchdJob fails when waitForLaunchdRelease times out", async () => {
+    await expect(
+      reloadLaunchdJob(
+        ACP_SUPERVISOR_LABEL,
+        "/tmp/dev.coordinator.acp-supervisor.plist",
+        501,
+        async () => ({ code: 0, stdout: "", stderr: "" }),
+        { pollMs: 1, timeoutMs: 10 }
+      )
+    ).rejects.toThrow(/did not release within timeout/)
+  })
+
+  test("verifyInstallation checks binary SHA-256 and launchctl print, and installCoordinator rolls back on bootstrap failure", async () => {
+    const checkout = makeTempDir("coord-checkout-")
+    const fakeHome = makeTempDir("coord-home-")
+    const distDir = path.join(checkout, "coordinator", "core-ts", "dist")
+    mkdirSync(distDir, { recursive: true })
+    const coordBinPath = path.join(distDir, "coord")
+    writeFileSync(coordBinPath, "#!/bin/sh\necho v1\n", { mode: 0o755 })
+
+    const res1 = await installCoordinator({ checkout, home: fakeHome, now: 1765300000 })
+    expect(res1.ok).toBe(true)
+    const v1Target = readlinkSync(res1.currentLink)
+    const v1Receipt = readFileSync(res1.receiptPath, "utf8")
+
+    const printedLabels: Array<string> = []
+    const okVerify = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      verifyOnly: true,
+      runCmd: async (argv) => {
+        if (argv[1] === "print") printedLabels.push(argv[2] ?? "")
+        return { code: 0, stdout: "loaded", stderr: "" }
+      }
+    })
+    expect(okVerify.ok).toBe(true)
+    expect(okVerify.verified).toBe(true)
+    expect(printedLabels.length).toBe(2)
+
+    const notLoadedVerify = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      verifyOnly: true,
+      runCmd: async () => ({ code: 113, stdout: "", stderr: "Could not find service" })
+    })
+    expect(notLoadedVerify.ok).toBe(false)
+    expect(notLoadedVerify.issues?.some((i) => i.includes("launchd job not loaded"))).toBe(true)
+
+    const parsedReceipt = JSON.parse(v1Receipt) as Record<string, unknown>
+    writeFileSync(res1.receiptPath, JSON.stringify({ ...parsedReceipt, binary_sha256: "0".repeat(64) }), "utf8")
+    const badShaVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(badShaVerify.ok).toBe(false)
+    expect(badShaVerify.issues?.some((i) => i.includes("binary_sha256 mismatch"))).toBe(true)
+
+    writeFileSync(res1.receiptPath, JSON.stringify({ ...parsedReceipt, binary_sha256: "not-hex" }), "utf8")
+    const invalidShaVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(invalidShaVerify.ok).toBe(false)
+    expect(invalidShaVerify.issues?.some((i) => i.includes("missing or invalid binary_sha256"))).toBe(true)
+    writeFileSync(res1.receiptPath, v1Receipt, "utf8")
+
+    writeFileSync(coordBinPath, "#!/bin/sh\necho v2\n", { mode: 0o755 })
+    await expect(
+      installCoordinator({
+        checkout,
+        home: fakeHome,
+        now: 1765300100,
+        reloadLaunchd: true,
+        runCmd: async (argv) => {
+          if (argv[1] === "bootout") return { code: 0, stdout: "", stderr: "" }
+          if (argv[1] === "print") return { code: 113, stdout: "", stderr: "" }
+          if (argv[1] === "bootstrap") return { code: 1, stdout: "", stderr: "bootstrap failed" }
+          return { code: 1, stdout: "", stderr: "" }
+        }
+      })
+    ).rejects.toThrow(/launchctl bootstrap .* failed/)
+
+    expect(readlinkSync(res1.currentLink)).toBe(v1Target)
+    expect(readFileSync(res1.receiptPath, "utf8")).toBe(v1Receipt)
+    expect(readFileSync(res1.binLink, "utf8")).toBe("#!/bin/sh\necho v1\n")
+  })
+
+  test("installCoordinator links emit-m1-health when present, verifyInstallation catches broken/missing link, and reloads m1-health plist if present", async () => {
+    const checkout = makeTempDir("coord-checkout-")
+    const fakeHome = makeTempDir("coord-home-")
+    const distDir = path.join(checkout, "coordinator", "core-ts", "dist")
+    const scriptsDir = path.join(checkout, "scripts")
+    mkdirSync(distDir, { recursive: true })
+    mkdirSync(scriptsDir, { recursive: true })
+    writeFileSync(path.join(distDir, "coord"), "#!/bin/sh\necho coord\n", { mode: 0o755 })
+    const m1HealthScript = path.join(scriptsDir, "emit_m1_health.py")
+    writeFileSync(m1HealthScript, "#!/usr/bin/env python3\nprint('ok')\n", { mode: 0o755 })
+
+    const expectedLink = path.join(fakeHome, ".local", "bin", "emit-m1-health")
+    const dryRes = await installCoordinator({ checkout, home: fakeHome, dryRun: true, now: 1765300200 })
+    expect(dryRes.ok).toBe(true)
+    expect(dryRes.m1HealthLink).toBe(expectedLink)
+    expect(dryRes.wouldWrite).toContain(expectedLink)
+    expect(readdirSync(fakeHome)).toEqual([])
+
+    // Pre-seed the exact broken symlink observed on live hosts before installing.
+    mkdirSync(path.dirname(expectedLink), { recursive: true })
+    symlinkSync("../lib/coordinator/current/emit-m1-health", expectedLink)
+
+    const liveRes = await installCoordinator({ checkout, home: fakeHome, now: 1765300200 })
+    expect(liveRes.ok).toBe(true)
+    expect(liveRes.m1HealthLink).toBe(expectedLink)
+    expect(lstatSync(expectedLink).isSymbolicLink()).toBe(true)
+    expect(readlinkSync(expectedLink)).toBe(m1HealthScript)
+
+    const okVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(okVerify.ok).toBe(true)
+    expect(okVerify.verified).toBe(true)
+    expect(okVerify.issues).toEqual([])
+
+    // Broken / unexpected target is caught by verifyInstallation.
+    unlinkSync(expectedLink)
+    const missingVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(missingVerify.ok).toBe(false)
+    expect(missingVerify.verified).toBe(false)
+    expect(missingVerify.issues?.some((i) => i.includes("missing emit-m1-health symlink"))).toBe(true)
+
+    symlinkSync("../lib/coordinator/current/emit-m1-health", expectedLink)
+    const brokenVerify = await installCoordinator({ checkout, home: fakeHome, verifyOnly: true })
+    expect(brokenVerify.ok).toBe(false)
+    expect(brokenVerify.verified).toBe(false)
+    expect(brokenVerify.issues?.some((i) => i.includes("unexpected emit-m1-health symlink target"))).toBe(true)
+
+    // When dev.coordinator.m1-health.plist exists, installCoordinator reloads it alongside v2.tick and acp-supervisor.
+    const m1PlistPath = path.join(fakeHome, "Library", "LaunchAgents", `${M1_HEALTH_LABEL}.plist`)
+    mkdirSync(path.dirname(m1PlistPath), { recursive: true })
+    writeFileSync(m1PlistPath, "<plist>m1-health</plist>\n", "utf8")
+
+    const reloadedRes = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      now: 1765300300,
+      reloadLaunchd: true,
+      runCmd: async (argv) => {
+        if (argv[1] === "print") return { code: 113, stdout: "", stderr: "" }
+        return { code: 0, stdout: "", stderr: "" }
+      }
+    })
+    expect(reloadedRes.ok).toBe(true)
+    expect(reloadedRes.launchctlReloaded).toBe(true)
+    expect(reloadedRes.reloadedLabels).toEqual([V2_TICK_LABEL, ACP_SUPERVISOR_LABEL, M1_HEALTH_LABEL])
+
+    const printedTargets: Array<string> = []
+    const verifyWithLaunchd = await installCoordinator({
+      checkout,
+      home: fakeHome,
+      verifyOnly: true,
+      runCmd: async (argv) => {
+        if (argv[1] === "print") printedTargets.push(argv[2] ?? "")
+        return { code: 0, stdout: "loaded", stderr: "" }
+      }
+    })
+    expect(verifyWithLaunchd.ok).toBe(true)
+    expect(printedTargets.some((t) => t.endsWith(`/${M1_HEALTH_LABEL}`))).toBe(true)
   })
 })

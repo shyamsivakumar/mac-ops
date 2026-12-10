@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { gunzipSync } from "node:zlib"
+import { makeAcpAdapter } from "./acp"
 import * as ask from "./ask"
 import * as claims from "./claims"
 import * as fix from "./fix"
@@ -15,10 +16,11 @@ import * as place from "./place"
 import * as props from "./props"
 import * as reap from "./reap"
 import * as route from "./route"
+import { runSelfHealingCapture, type SelfHealOpenTicketFn } from "./self_heal"
 import { appendJournalRows, LIVE_T3_STATUSES, makeT3Adapter, readBoardItems, reconcileBoard, runGh, syncBoardFile, validSessionId, type T3Adapter, type T3SessionStatus } from "./shell"
 import * as start from "./start"
-import { checkGateTamper, resolveRepoRunner, type PrSnapshot } from "./tamper"
-import { asFinite, asPosInt, cmpStr, HEAD_RE, isRecord, normRow, REPO_RE, sOpt, type UnknownRecord } from "./util"
+import { checkGateTamper, type PrSnapshot } from "./tamper"
+import { asFinite, asPosInt, cmpStr, HEAD_RE, isRecord, normRow, REPO_RE, resolveRepoRoot, sOpt, type UnknownRecord } from "./util"
 
 export const TIERS = ["journal", "claims", "route", "launch", "gate", "fix", "land", "reap", "start", "ask"] as const
 export const DEFAULT_JOURNAL_DIR = process.env.COORD_JOURNAL_DIR ?? path.join(os.homedir(), ".local", "state", "coordinator", "journal")
@@ -79,6 +81,77 @@ export interface TickOptions {
   readonly fetchCurrent?: boolean; readonly currentState?: CurrentState; readonly loadavg?: readonly [number, number]
   readonly extraState?: Rec; readonly gh?: GhFn; readonly t3?: T3Adapter; readonly runners?: Record<string, T3Adapter>
   readonly appendBatch?: AppendFn; readonly syncBoard?: BoardSyncFn; readonly healthStateDir?: string
+  readonly scenariosDir?: string; readonly openTicketFn?: SelfHealOpenTicketFn
+}
+
+const REVIEW_RUNNER_KINDS = new Set(["gate", "review", "prereview", "vote"])
+const FIX_RUNNER_KINDS = new Set(["fix", "check", "prereview-fix"])
+
+/** Resolve configured runner name for a repository and activity kind. */
+export function resolveRepoRunner(
+  config: unknown,
+  repo?: string | null,
+  kind?: string | null
+): string {
+  const cfg = isRecord(config) ? config : null
+  const repos = cfg && isRecord(cfg.repos) ? cfg.repos : null
+  const repoKey = sOpt(repo)
+  let repoCfg: Rec | null = null
+  if (repos && repoKey) {
+    if (isRecord(repos[repoKey])) repoCfg = repos[repoKey]
+    else if (repoKey.includes("/")) {
+      const shortName = repoKey.slice(repoKey.lastIndexOf("/") + 1)
+      if (shortName && isRecord(repos[shortName])) repoCfg = repos[shortName]
+    } else {
+      const qualified = `shyamsivakumar/${repoKey}`
+      if (isRecord(repos[qualified])) repoCfg = repos[qualified]
+    }
+  }
+  if (repoCfg) {
+    const k = (sOpt(kind) ?? "build").toLowerCase()
+    const perKind = REVIEW_RUNNER_KINDS.has(k)
+      ? sOpt(repoCfg.gateRunner)
+      : FIX_RUNNER_KINDS.has(k)
+        ? sOpt(repoCfg.fixRunner)
+        : (k === "build" || launch.BUILD_TASK_TYPES.has(k))
+          ? sOpt(repoCfg.buildRunner)
+          : null
+    if (perKind) return perKind
+    const repoRunner = sOpt(repoCfg.runner)
+    if (repoRunner) return repoRunner
+  }
+  return (cfg ? sOpt(cfg.runner) : null) ?? "t3"
+}
+
+/** Capture a live PR snapshot via GitHub CLI for gate tamper comparison. */
+export async function capturePrSnapshot(repo: string, pr: number, gh: GhFn): Promise<PrSnapshot | null> {
+  const cleanRepo = validRepo(repo)
+  const prNum = asPosInt(pr)
+  if (!cleanRepo || prNum === null) return null
+  const [rc, out] = await gh(["pr", "view", String(prNum), "-R", cleanRepo, "--json", "headRefOid,state,labels,commits"])
+  if (rc !== 0) return null
+  let raw: unknown
+  try { raw = JSON.parse(out) } catch { return null }
+  if (!isRecord(raw)) return null
+  const head = validHead(raw.headRefOid)
+  if (!head) return null
+  const state = (sOpt(raw.state) ?? "OPEN").toUpperCase()
+  const labelNames: Array<string> = []
+  if (Array.isArray(raw.labels)) {
+    for (const item of raw.labels) {
+      if (typeof item === "string" && item.trim()) labelNames.push(item.trim())
+      else if (isRecord(item) && typeof item.name === "string" && item.name.trim()) labelNames.push(item.name.trim())
+    }
+  }
+  return {
+    repo: cleanRepo,
+    pr: prNum,
+    head,
+    state,
+    merged: state === "MERGED",
+    labels: labelNames,
+    ...(Array.isArray(raw.commits) ? { commitCount: raw.commits.length } : {})
+  }
 }
 
 const validRepo = (v: unknown): string | null => (typeof v === "string" && !v.startsWith("-") && REPO_RE.test(v) ? v : null)
@@ -469,14 +542,15 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
 async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArray<string>; readonly jbase: string; readonly startedMs: number; readonly effNow: number; readonly dryRun: boolean }): Promise<TickResult> {
   const { effNow, dryRun, startedMs } = opts
   const emptyErr = (error: string): TickResult => ({ ts: effNow, elapsed_seconds: Math.round(((performance.now() - startedMs) / 1000) * 10000) / 10000, dry_run: dryRun, tiers: [], actions: [], results: [], appended: [], unknown: [], unreadable: 0, counts: {}, error })
-  const cfg = opts.config ?? findJson([process.env.COORDQ_TICKETS_CONFIG, path.join(os.homedir(), ".coordinator", "tickets.json"), path.resolve(process.cwd(), "coordinator", "config", "tickets.json")]) ?? {}
+  const repoRoot = resolveRepoRoot()
+  const cfg = opts.config ?? findJson([process.env.COORDQ_TICKETS_CONFIG, path.resolve(process.cwd(), "coordinator", "config", "tickets.json"), path.join(repoRoot, "coordinator", "config", "tickets.json"), path.join(os.homedir(), ".coordinator", "tickets.json")]) ?? {}
   const effModels = opts.models ?? findJson([path.join(os.homedir(), ".coordinator", "models.json"), path.resolve(process.cwd(), "coordinator", "models.json")]) ?? (route.DEFAULT_MODELS as unknown as Rec)
   const extra = opts.extraState ?? {}
-  const effRunnersCfg = opts.runnersConfig ?? (isRecord(extra.runners_config) ? extra.runners_config : null) ?? findJson([path.join(os.homedir(), ".coordinator", "runners.json"), path.resolve(process.cwd(), "coordinator", "config", "runners.json")]) ?? (isRecord(cfg.runners) ? cfg.runners : (DEFAULT_RUNNERS_CFG as unknown as Rec))
+  const effRunnersCfg = opts.runnersConfig ?? (isRecord(extra.runners_config) ? extra.runners_config : null) ?? findJson([path.resolve(process.cwd(), "coordinator", "config", "runners.json"), path.join(repoRoot, "coordinator", "config", "runners.json"), path.join(os.homedir(), ".coordinator", "runners.json")]) ?? (isRecord(cfg.runners) ? cfg.runners : (DEFAULT_RUNNERS_CFG as unknown as Rec))
   const reposCfg = isRecord(cfg.repos) ? cfg.repos : (start.DEFAULT_REPOS as unknown as Rec)
   const gh: GhFn = opts.gh ?? ((args) => runGh(args))
   const defaultT3 = opts.t3 ?? makeT3Adapter()
-  const runners: Record<string, T3Adapter> = opts.runners ?? { t3: defaultT3 }
+  const runners: Record<string, T3Adapter> = opts.runners ?? { t3: defaultT3, acp: makeAcpAdapter() }
 
   let cur: CurrentState | undefined = opts.currentState
   if (cur?.error) return emptyErr(cur.error)
@@ -563,8 +637,30 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
       actions.push({ kind: "journal_event", target: req.attempt, detail: `place_wait ${req.attempt} (${pl.reason})`, payload: { event: { event: "place_wait", actor: "place", repo: req.repo, ticket: req.ticket, pr: req.pr, head: req.head, kind: req.kind, attempt: req.attempt, data: { reason: pl.reason, owner: "place", deadline: effNow + 300, required_capabilities: [...pl.required_capabilities], rejected: { ...pl.rejected } } } } })
       return
     }
-    const preferredRunner = resolveRepoRunner(cfg, effModels, req.repo, req.kind, { selection: req.model_selection as UnknownRecord | null })
-    const effRunner = pl.status === "placed" && pl.runner && runners[pl.runner] ? pl.runner : runners[preferredRunner] ? preferredRunner : "t3"
+    const preferredRunner = resolveRepoRunner(cfg, req.repo, req.kind)
+    const targetRunner = pl.status === "placed" && pl.runner && pl.runner !== "m4" ? pl.runner : preferredRunner
+    if (!runners[targetRunner]) {
+      actions.push({
+        kind: "journal_event",
+        target: req.attempt,
+        detail: `launch_failed ${req.attempt} (unknown_runner:${targetRunner})`,
+        payload: {
+          event: {
+            event: "launch_failed",
+            actor: "tick",
+            repo: req.repo,
+            ticket: req.ticket,
+            pr: req.pr,
+            head: req.head,
+            kind: req.kind,
+            attempt: req.attempt,
+            data: { error: `unknown_runner:${targetRunner}`, request: req.attempt, runner: targetRunner }
+          }
+        }
+      })
+      return
+    }
+    const effRunner = targetRunner
     actions.push({ kind: "t3_launch", target: req.attempt, detail: `launch ${req.kind} ${req.attempt} on ${req.workspace} (${req.model_selection?.model ?? "default"})`, payload: { req, attempt_row: attRow, extra: reqExtra, runner: effRunner, placed: { runner: pl.runner ?? effRunner, reason: pl.status === "placed" ? pl.reason : "no_health_fallback", capabilities: [...pl.required_capabilities] } } })
     if (labelAction) actions.push(labelAction)
   }
@@ -608,6 +704,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     return retry ? ids.formatActivityId(kind, repo, prNum, { head, attempt: info.next_attempt }) : `${kind}:${repo}#${prNum}:${head}`
   }
 
+  const liveGh = Boolean(opts.fetchCurrent || opts.gh !== undefined)
   let moMergedThisTick = false
   for (const [k, pv] of prEntries) {
     if (!pv.head) continue
@@ -616,20 +713,62 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     const ld = gateTamperedOnHead
       ? { action: "wait" as const, reason: "gate_tampered", head: pv.head, ticket: pv.ticket, unknown: [] }
       : land.decide(sliced.sub, pv.repo, pv.pr, { head: pv.head, base: pv.base, uiVisual: isUi })
-    if (isRecord(extra.gate_snapshots) && isRecord(extra.gate_snapshots[k])) {
-      const gs = extra.gate_snapshots[k] as Rec
-      if (isRecord(gs.before) && isRecord(gs.after)) {
-        const tamperRes = checkGateTamper(gs.before as unknown as PrSnapshot, gs.after as unknown as PrSnapshot, {
-          gateAttempt: typeof gs.gateAttempt === "string" ? gs.gateAttempt : undefined,
-          ticket: pv.ticket,
-          now: effNow
-        })
-        if (tamperRes.tampered && !gateTamperedOnHead) {
+    const hasGateJobEnded = sliced.sub.some((e) =>
+      e.event === "job_ended" &&
+      (e.head === pv.head || (e.head === null && typeof e.attempt === "string" && e.attempt.startsWith(`gate:${pv.repo}#${pv.pr}:${pv.head}`))) &&
+      (e.kind === "gate" || (typeof e.attempt === "string" && e.attempt.startsWith("gate:")))
+    )
+    const hasGateVerdict = gd.verdict === "PASS" || gd.verdict === "FAIL" || gd.verdict === "SPLIT" || hasGateJobEnded
+    let queuedBeforeSnap: PrSnapshot | null = null
+    let latestGateAttempt: string | undefined
+    for (const e of sliced.sub) {
+      if (e.event === "gate_queued" && e.head === pv.head) {
+        if (typeof e.attempt === "string" && e.attempt) latestGateAttempt = e.attempt
+        if (isRecord(e.data.before_snapshot)) queuedBeforeSnap = e.data.before_snapshot as unknown as PrSnapshot
+      }
+    }
+    const explicitSnap = isRecord(extra.gate_snapshots) && isRecord(extra.gate_snapshots[k]) ? (extra.gate_snapshots[k] as Rec) : null
+    if (explicitSnap || (hasGateVerdict && (liveGh || queuedBeforeSnap !== null))) {
+      const before = (explicitSnap && isRecord(explicitSnap.before) ? (explicitSnap.before as unknown as PrSnapshot) : null) ?? queuedBeforeSnap
+      const after = (explicitSnap && isRecord(explicitSnap.after) ? (explicitSnap.after as unknown as PrSnapshot) : null) ?? (liveGh ? await capturePrSnapshot(pv.repo, pv.pr, gh) : null)
+      if (!before || !after) {
+        if (!gateTamperedOnHead) {
+          actions.push({
+            kind: "journal_event",
+            target: k,
+            detail: `gate_tampered ${k} (${!before ? "missing_before_snapshot" : "missing_after_snapshot"})`,
+            payload: {
+              event: {
+                event: "gate_tampered",
+                actor: "tamper",
+                repo: pv.repo,
+                pr: pv.pr,
+                head: pv.head,
+                ticket: pv.ticket,
+                kind: "gate",
+                data: {
+                  reasons: [!before ? "missing_before_snapshot" : "missing_after_snapshot"],
+                  verdict_void: true,
+                  re_gate: true
+                }
+              }
+            }
+          })
+        }
+        continue
+      }
+      const tamperRes = checkGateTamper(before, after, {
+        gateAttempt: (explicitSnap && typeof explicitSnap.gateAttempt === "string" ? explicitSnap.gateAttempt : undefined) ?? latestGateAttempt,
+        ticket: pv.ticket,
+        now: effNow
+      })
+      if (tamperRes.tampered) {
+        if (!gateTamperedOnHead) {
           for (const tev of tamperRes.events) {
             actions.push({ kind: "journal_event", target: k, detail: `gate_tampered ${k} (${tamperRes.reasons.join(",")})`, payload: { event: tev } })
           }
-          continue
         }
+        continue
       }
     }
     if (ld.action === "wait" && ld.reason === "merge_in_flight" && pv.merge_intent) {
@@ -643,7 +782,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     } else if (fd.action === "send-fix" && fd.head && fd.brief && !livePrs.has(k)) {
       const rd = route.pick(routeState, { kind: "fix", now: effNow }), attId = makeRetryAttId("fix", pv.repo, pv.pr, fd.head)
       genWants.push({ kind: "fix", taskType: "fix", repo: pv.repo, pr: pv.pr, head: fd.head, base: pv.base ?? "main", clientRequestId: attId, title: `Fix ${pv.repo}#${pv.pr}`, brief: fd.brief, priority: 2, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}) })
-      wantExtras[attId] = { fix_reason: fd.reason }
+      wantExtras[attId] = { fix_reason: fd.reason, base: pv.base ?? "main", branch: cur && isRecord(cur.open_prs[k]) ? sOpt(cur.open_prs[k]!.branch) : null }
     } else if (ld.action === "hold" && ld.head && pv.held_reason !== ld.reason) {
       actions.push({ kind: "journal_event", target: k, detail: `hold ${k} (${ld.reason})`, payload: { event: { event: "merge_held", repo: pv.repo, pr: pv.pr, head: ld.head, ticket: ld.ticket ?? pv.ticket, data: { reason: ld.reason } } } })
     } else if (gd.verdict === "none" && !pv.held_reason && !livePrs.has(k)) {
@@ -657,9 +796,9 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
         continue
       }
       const attId = makeRetryAttId("gate", pv.repo, pv.pr, pv.head)
-      const uiNote = isUi ? ` Verify UI screenshots via scripts/ui_evidence.py and end with UI_VISUAL: PASS ${pv.head}.` : ""
+      const uiNote = isUi ? ` Verify UI screenshots via coord ui-evidence verify --dir evidence/<KEY>/ui --head ${pv.head} and end with UI_VISUAL: PASS ${pv.head}.` : ""
       genWants.push({ kind: "gate", taskType: "review", repo: pv.repo, pr: pv.pr, head: pv.head, base: pv.base ?? "main", clientRequestId: attId, title: `Gate ${pv.repo}#${pv.pr}`, brief: `Gate review ${pv.repo}#${pv.pr} head ${pv.head} against ${pv.base ?? "main"}.${uiNote}`, priority: 3, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}) })
-      wantExtras[attId] = { base: pv.base ?? "main" }
+      wantExtras[attId] = { base: pv.base ?? "main", branch: cur && isRecord(cur.open_prs[k]) ? sOpt(cur.open_prs[k]!.branch) : null, ui_visual: isUi }
     }
     if (fd.action === "give-up" && fd.head && ld.action !== "merge") {
       if (fd.reason === "round_cap" && !pv.round_cap) {
@@ -779,7 +918,7 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     if (liveTks.has(tk) || (cand.scope.length > 0 && cscope.length === 0) || (cscope.length > 0 && !admitted.has(ticketKey(cand.repo.toLowerCase(), cand.ticket)))) continue
     const rd = route.pick(routeState, { kind: "build", task_type: cand.ticket_type ?? "standard", now: effNow }), attId = `ticket:${cand.repo}#${cand.ticket}:a${cand.attempt}`
     genWants.push({ kind: "build", taskType: cand.ticket_type ?? "standard", repo: cand.repo, ticket: cand.ticket, attempt_num: cand.attempt, clientRequestId: attId, title: `${cand.key ?? `#${cand.ticket}`} build`, brief: `Build ${cand.repo}#${cand.ticket} (attempt ${cand.attempt}).`, priority: 1, ...(!rd.fallback && rd.entry_id ? { preferred: rd.entry_id } : {}), ...(cand.stack_ref ? { workspaceStrategy: { type: "worktree", baseRef: cand.stack_ref, startFromOrigin: true } } : {}) })
-    wantExtras[attId] = { scope: cscope, attempt_num: cand.attempt, lease_seconds: claims.leaseSeconds(claimsState, cand.ticket_type) }
+    wantExtras[attId] = { scope: cscope, attempt_num: cand.attempt, lease_seconds: claims.leaseSeconds(claimsState, cand.ticket_type), base: cand.stack_ref ? cand.stack_ref.replace(/^origin\//, "") : "main" }
     const issLbls = cur && isRecord(cur.open_issues[tk]) && Array.isArray(cur.open_issues[tk]!.labels) ? (cur.open_issues[tk]!.labels as Array<string>) : []
     if (!cur || !issLbls.includes("stage:started")) startLabels[attId] = { kind: "gh_label", target: tk, detail: `label ${tk} stage:started`, payload: { repo: cand.repo, ticket: cand.ticket, label: "stage:started", remove_label: "stage:todo", require_key: attId } }
   }
@@ -918,33 +1057,64 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
     }
     if (action.kind === "t3_launch" || action.kind === "t3_send") {
       const req = p.req as launch.LaunchRequest, rExtra = isRecord(p.extra) ? p.extra : {}, attRow = isRecord(p.attempt_row) ? p.attempt_row : null
-      const rName = String(p.runner ?? "t3"), adapter = runners[rName] ?? defaultT3, sel = req.model_selection, mod = sel?.model ?? null, prov = sel?.instanceId ?? null
+      const rName = String(p.runner ?? "t3"), adapter = runners[rName], sel = req.model_selection, mod = sel?.model ?? null, prov = sel?.instanceId ?? null
       let tidOut: string | null = null, errOut = "", errCode: string | null = null
-      try {
-        if (action.kind === "t3_send") {
-          const tid = validSessionId(req.thread_id)
-          if (!tid) { failedKeys.add(req.attempt); return { action, ok: false, output: "invalid thread id", events: [], skipped: false } }
-          await adapter.send(tid, req.brief, req.attempt); tidOut = tid
-        } else {
-          tidOut = await adapter.start({ attempt: req.attempt, title: req.title, brief: req.brief, runtimeMode: req.runtime_mode, projectId: req.project_id, modelSelection: sel ? (sel as unknown as Rec) : null, workspaceStrategy: req.workspace_strategy })
+      if (!adapter) {
+        errOut = `unknown_runner:${rName}`
+        errCode = "unknown_runner"
+      } else {
+        try {
+          if (action.kind === "t3_send") {
+            const tid = validSessionId(req.thread_id)
+            if (!tid) { failedKeys.add(req.attempt); return { action, ok: false, output: "invalid thread id", events: [], skipped: false } }
+            await adapter.send(tid, req.brief, req.attempt); tidOut = tid
+          } else {
+            const repoCfg = req.repo && isRecord(reposCfg[req.repo]) ? (reposCfg[req.repo] as Rec) : null
+            const repoCheckout = repoCfg ? sOpt(repoCfg.checkout) : null
+            tidOut = await adapter.start({
+              attempt: req.attempt,
+              title: req.title,
+              brief: req.brief,
+              runtimeMode: req.runtime_mode,
+              projectId: req.project_id,
+              modelSelection: sel ? (sel as unknown as Rec) : null,
+              workspaceStrategy: req.workspace_strategy,
+              kind: req.kind,
+              repo: req.repo,
+              ticket: req.ticket,
+              pr: req.pr,
+              head: req.head,
+              cwd: sOpt(rExtra.cwd),
+              base: sOpt(rExtra.base),
+              branch: sOpt(rExtra.branch),
+              checkout: repoCheckout,
+              allowedPaths: Array.isArray(rExtra.scope) ? (rExtra.scope as Array<string>) : null,
+              uiVisual: Boolean(rExtra.ui_visual)
+            })
+          }
+        } catch (err) {
+          errOut = err instanceof Error ? err.message : String(err)
+          errCode = errOut.includes("missing_thread_id_in_launch_response") ? "missing_thread_id_in_launch_response" : "adapter_error"
         }
-      } catch (err) {
-        errOut = err instanceof Error ? err.message : String(err)
-        errCode = errOut.includes("missing_thread_id_in_launch_response") ? "missing_thread_id_in_launch_response" : "adapter_error"
       }
       const evs: Array<Rec> = [], baseFields = { attempt: req.attempt, kind: req.kind, repo: req.repo, ticket: req.ticket, pr: req.pr, head: req.head }
       if (!errCode && tidOut) {
         sessionRunners[tidOut] = rName
-        const placed = isRecord(p.placed) ? p.placed : null, placedRunner = String(placed?.runner ?? rName)
+        const placed = isRecord(p.placed) ? p.placed : null, placedHost = placed ? String(placed.runner ?? rName) : null
+        const hostField = placedHost ? { host: placedHost } : {}
         if (action.kind === "t3_launch") {
-          if (placed) evs.push(normRow({ event: "placed", ...baseFields, arm: placedRunner, data: { runner: placedRunner, reason: placed.reason ?? "ok", capabilities: placed.capabilities ?? [] } }, effNow))
-          evs.push(normRow({ event: "activity_scheduled", ...baseFields, model: mod, data: { runner: placedRunner, workspace: req.workspace } }, effNow))
+          if (placed) evs.push(normRow({ event: "placed", ...baseFields, arm: placedHost ?? rName, data: { runner: placedHost ?? rName, adapter: rName, reason: placed.reason ?? "ok", capabilities: placed.capabilities ?? [] } }, effNow))
+          evs.push(normRow({ event: "activity_scheduled", ...baseFields, model: mod, data: { runner: rName, ...hostField, workspace: req.workspace } }, effNow))
         }
         if (attRow) evs.push(normRow({ ...attRow, thread: tidOut }, effNow))
-        if (action.kind === "t3_launch") evs.push(normRow({ event: "activity_started", ...baseFields, thread: tidOut, model: mod, data: { runner: placedRunner, workspace: req.workspace } }, effNow))
-        evs.push(normRow({ event: "launched", ...baseFields, thread: tidOut, model: mod, data: { request: req.attempt, provider: prov, workspace: req.workspace, title: req.title, runner: placedRunner } }, effNow))
+        if (action.kind === "t3_launch") evs.push(normRow({ event: "activity_started", ...baseFields, thread: tidOut, model: mod, data: { runner: rName, ...hostField, workspace: req.workspace } }, effNow))
+        evs.push(normRow({ event: "launched", ...baseFields, thread: tidOut, model: mod, data: { request: req.attempt, provider: prov, workspace: req.workspace, title: req.title, runner: rName, ...hostField } }, effNow))
         if (sel && prov && mod) { inTickProv.set(prov, (inTickProv.get(prov) ?? 0) + 1); evs.push(normRow(route.observeEvent(sel as unknown as Rec, { demand: provDemand(prov), success: true, ts: effNow, actor: "tick" }), effNow)) }
-        if (req.kind === "gate" && req.repo && req.pr && req.head) evs.push(normRow({ event: "gate_queued", ...baseFields, thread: tidOut, model: mod, data: { base: rExtra.base ?? "main" } }, effNow))
+        if (req.kind === "gate" && req.repo && req.pr && req.head) {
+          const gateRepo = validRepo(req.repo), gatePr = asPosInt(req.pr)
+          const beforeSnap = gateRepo && gatePr !== null && liveGh ? await capturePrSnapshot(gateRepo, gatePr, gh) : null
+          evs.push(normRow({ event: "gate_queued", ...baseFields, thread: tidOut, model: mod, data: { base: rExtra.base ?? "main", ...(liveGh ? { before_snapshot: beforeSnap } : {}) } }, effNow))
+        }
         else if (req.kind === "fix" && req.repo && req.pr && req.head) evs.push(normRow({ event: "fix_sent", ...baseFields, thread: tidOut, model: mod, data: { reason: rExtra.fix_reason ?? "failed_gate" } }, effNow))
         else if (req.kind === "build" && req.repo && req.ticket !== null) {
           const scope = Array.isArray(rExtra.scope) ? (rExtra.scope as Array<string>) : []
@@ -988,6 +1158,17 @@ async function runTickLocked(opts: TickOptions & { readonly jpaths: ReadonlyArra
   }
   if (pendingTelemetry.length > 0) await recordBatch(pendingTelemetry)
   for (const act of actions) results.push(await executeOne(act))
+
+  if (!dryRun && (Boolean(opts.fetchCurrent) || Boolean(extra.run_self_heal))) {
+    const healRes = await runSelfHealingCapture(previewEvents, {
+      dryRun,
+      scenariosDir: opts.scenariosDir,
+      openTicketFn: opts.openTicketFn,
+      now: effNow,
+      ghFn: gh
+    })
+    if (healRes.events.length > 0) await recordBatch(healRes.events)
+  }
 
   tiersRan.push("ask")
   const askState = ask.evaluate(previewEvents, { now: effNow })
