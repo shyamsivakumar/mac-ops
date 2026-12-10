@@ -9,7 +9,7 @@
       "mode": "yolo",
       "default_model": "gemini-4-neon-high",
       "auth": "google_oauth",
-      "enabled": true,
+      "enabled": false,
       "manifest": {
         "workspace": "local",
         "follow_up": true,
@@ -47,7 +47,7 @@
       "env": {},
       "default_model": "gemini-4-neon",
       "auth": "cursor_login",
-      "enabled": true,
+      "enabled": false,
       "manifest": {
         "workspace": "local",
         "follow_up": true,

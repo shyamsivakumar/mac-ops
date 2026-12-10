@@ -32,6 +32,7 @@ export interface InstallCoordinatorOptions {
   readonly verifyOnly?: boolean
   readonly intervalSeconds?: number
   readonly now?: number
+  readonly reloadLaunchd?: boolean
   readonly runCmd?: RunCmdFn
 }
 
@@ -222,23 +223,35 @@ const atomicSymlink = async (target: string, dest: string): Promise<void> => {
   }
 }
 
+const HEX64_RE = /^[0-9a-f]{64}$/
+
 const verifyInstallation = async (
-  home: string,
+  _home: string,
   expectedPlists: ReadonlyArray<PlistTarget>,
   currentLink: string,
   binLink: string,
-  receiptPath: string
+  receiptPath: string,
+  opts?: { readonly checkLaunchd?: boolean; readonly runCmd?: RunCmdFn }
 ): Promise<{ readonly verified: boolean; readonly issues: Array<string> }> => {
   const issues: Array<string> = []
 
+  let actualBinarySha256: string | null = null
   const curStat = await lstat(currentLink).catch(() => null)
   if (!curStat?.isSymbolicLink()) {
     issues.push(`missing current symlink: ${currentLink}`)
   } else {
     const raw = await readlink(currentLink).catch(() => "")
     const resolvedCurrent = path.resolve(path.dirname(currentLink), raw)
-    if (!existsSync(path.join(resolvedCurrent, "coord"))) {
+    const coordPath = path.join(resolvedCurrent, "coord")
+    if (!existsSync(coordPath)) {
       issues.push(`current release missing coord binary: ${resolvedCurrent}`)
+    } else {
+      const bytes = await readFile(coordPath).catch(() => null)
+      if (bytes === null) {
+        issues.push(`unreadable coord binary: ${coordPath}`)
+      } else {
+        actualBinarySha256 = crypto.createHash("sha256").update(bytes).digest("hex")
+      }
     }
   }
 
@@ -272,8 +285,26 @@ const verifyInstallation = async (
       if (parsed.harness !== "v2" || parsed.native !== true) {
         issues.push(`invalid receipt metadata in ${receiptPath}`)
       }
+      const receiptSha = parsed.binary_sha256
+      if (typeof receiptSha !== "string" || !HEX64_RE.test(receiptSha)) {
+        issues.push(`missing or invalid binary_sha256 in ${receiptPath}`)
+      } else if (actualBinarySha256 !== null && receiptSha !== actualBinarySha256) {
+        issues.push(`binary_sha256 mismatch: receipt=${receiptSha} actual=${actualBinarySha256}`)
+      }
     } catch {
       issues.push(`malformed JSON receipt: ${receiptPath}`)
+    }
+  }
+
+  if (opts?.checkLaunchd) {
+    const runCmd = opts.runCmd ?? defaultRunCmd
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501
+    for (const pl of expectedPlists) {
+      const target = `gui/${uid}/${pl.label}`
+      const res = await runCmd(["launchctl", "print", target])
+      if (res.code !== 0) {
+        issues.push(`launchd job not loaded: ${target} (exit ${res.code})`)
+      }
     }
   }
 
@@ -308,12 +339,18 @@ export async function reloadLaunchdJob(
   const target = `gui/${uid}/${label}`
   const domain = `gui/${uid}`
   await runCmd(["launchctl", "bootout", target])
-  await waitForLaunchdRelease(target, runCmd, opts)
+  const released = await waitForLaunchdRelease(target, runCmd, opts)
+  if (!released) {
+    throw new Error(`launchctl bootout ${label} did not release within timeout`)
+  }
   let res = await runCmd(["launchctl", "bootstrap", domain, plistPath])
   const errText = (res.stderr || res.stdout).trim()
   if (res.code !== 0 && (res.code === 5 || errText.toLowerCase().includes("already in progress"))) {
     await sleepMs(opts?.retryDelayMs ?? 500)
-    await waitForLaunchdRelease(target, runCmd, { timeoutMs: 2_000, pollMs: opts?.pollMs ?? 200 })
+    const retryReleased = await waitForLaunchdRelease(target, runCmd, { timeoutMs: 2_000, pollMs: opts?.pollMs ?? 200 })
+    if (!retryReleased) {
+      throw new Error(`launchctl bootout ${label} did not release within timeout`)
+    }
     res = await runCmd(["launchctl", "bootstrap", domain, plistPath])
   }
   if (res.code !== 0) {
@@ -352,7 +389,11 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
   ]
 
   if (verifyOnly) {
-    const v = await verifyInstallation(home, plists, currentLink, binLink, receiptPath)
+    const checkLaunchd = shouldReloadLaunchd(home, false, false) || Boolean(opts.runCmd)
+    const v = await verifyInstallation(home, plists, currentLink, binLink, receiptPath, {
+      checkLaunchd,
+      runCmd: opts.runCmd
+    })
     return {
       ok: v.verified,
       dryRun: false,
@@ -427,6 +468,15 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
   await mkdir(releasesDir, { recursive: true })
   await mkdir(logsDir, { recursive: true })
 
+  const prevCurrentStat = await lstat(currentLink).catch(() => null)
+  const prevCurrentTarget = prevCurrentStat?.isSymbolicLink()
+    ? await readlink(currentLink).catch(() => null)
+    : null
+  const prevReceiptStat = await lstat(receiptPath).catch(() => null)
+  const prevReceiptRaw = prevReceiptStat?.isFile()
+    ? await readFile(receiptPath).catch(() => null)
+    : null
+
   const stageDir = path.join(releasesDir, `.stage-${crypto.randomUUID().slice(0, 12)}`)
   await mkdir(stageDir, { recursive: true })
   try {
@@ -472,14 +522,29 @@ export async function installCoordinator(opts: InstallCoordinatorOptions): Promi
 
   const reloadedLabels: Array<string> = []
   let launchctlReloaded = false
-  if (shouldReloadLaunchd(home, dryRun, verifyOnly)) {
+  const doReload = !dryRun && !verifyOnly && (opts.reloadLaunchd ?? shouldReloadLaunchd(home, dryRun, verifyOnly))
+  if (doReload) {
     const runCmd = opts.runCmd ?? defaultRunCmd
     const uid = typeof process.getuid === "function" ? process.getuid() : 501
-    for (const pl of plists) {
-      await reloadLaunchdJob(pl.label, pl.path, uid, runCmd)
-      reloadedLabels.push(pl.label)
+    try {
+      for (const pl of plists) {
+        await reloadLaunchdJob(pl.label, pl.path, uid, runCmd)
+        reloadedLabels.push(pl.label)
+      }
+      launchctlReloaded = true
+    } catch (err) {
+      if (prevCurrentTarget !== null) {
+        await atomicSymlink(currentLink, prevCurrentTarget).catch(() => undefined)
+      } else {
+        await unlink(currentLink).catch(() => undefined)
+      }
+      if (prevReceiptRaw !== null) {
+        await atomicWriteFile(receiptPath, prevReceiptRaw, 0o600).catch(() => undefined)
+      } else {
+        await unlink(receiptPath).catch(() => undefined)
+      }
+      throw err
     }
-    launchctlReloaded = true
   }
 
   return {

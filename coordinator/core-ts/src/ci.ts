@@ -1,12 +1,15 @@
 import { existsSync } from "node:fs"
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
+import * as fix from "./fix"
 import * as gate from "./gate"
 import { parse as parseJournalStream, state as foldJournalState } from "./journal_views"
 import * as land from "./land"
 import { parseEvalCases, runSelfHealingEvals } from "./learn"
+import * as props from "./props"
 import { runIsolationProbes } from "./sandbox"
 import { collectReplayTargets } from "./shell"
+import * as start from "./start"
 import { isRecord, splitLines } from "./util"
 
 export interface ExecResult {
@@ -103,7 +106,7 @@ export interface RunCheckSuiteOptions {
   readonly runEvalsFn?: RunEvalsFn
 }
 
-const VALID_RULE_CHECKS = new Set(["grep", "lint", "type", "property"])
+const VALID_RULE_CHECKS = new Set(["grep"])
 
 const defaultExec: ExecFn = async (cmd, cwd) => {
   const proc = Bun.spawn([...cmd], {
@@ -178,7 +181,8 @@ export async function checkNoCiWorkflows(repoRoot: string): Promise<NoCiWorkflow
   }
 }
 
-const globToRegExp = (pattern: string): RegExp => {
+/** Convert a simple glob pattern (* and ?) into a full-match RegExp. */
+export const globToRegExp = (pattern: string): RegExp => {
   let regex = "^"
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!
@@ -196,7 +200,8 @@ const globToRegExp = (pattern: string): RegExp => {
   return new RegExp(regex)
 }
 
-const validateFindingRule = (raw: unknown): FindingRule => {
+/** Validate and normalize a raw finding rule object, failing closed on unsupported checks. */
+export const validateFindingRule = (raw: unknown): FindingRule => {
   if (!isRecord(raw)) throw new Error("finding rule must be an object")
   const id = typeof raw.id === "string" && raw.id ? raw.id : null
   const check = typeof raw.check === "string" && raw.check ? raw.check : null
@@ -219,14 +224,35 @@ const validateFindingRule = (raw: unknown): FindingRule => {
   return { id, check, paths, pattern, scope, message }
 }
 
-const listGitChangedAndUntracked = async (repoRoot: string): Promise<Array<string>> => {
+const resolveMergeBase = async (repoRoot: string): Promise<string | null> => {
+  const mb = await defaultExec(["git", "-C", repoRoot, "merge-base", "origin/main", "HEAD"], repoRoot).catch(() => ({
+    code: 1,
+    stdout: "",
+    stderr: ""
+  }))
+  if (mb.code === 0 && mb.stdout.trim()) return mb.stdout.trim()
+  const headRes = await defaultExec(["git", "-C", repoRoot, "rev-parse", "--verify", "HEAD"], repoRoot).catch(() => ({
+    code: 1,
+    stdout: "",
+    stderr: ""
+  }))
+  if (headRes.code === 0 && headRes.stdout.trim()) return "HEAD"
+  return null
+}
+
+const listGitChangedAndUntracked = async (
+  repoRoot: string,
+  mergeBase: string | null
+): Promise<{ readonly changed: Array<string>; readonly untracked: Set<string> }> => {
   const seen = new Set<string>()
-  const cmds: ReadonlyArray<ReadonlyArray<string>> = [
-    ["git", "-C", repoRoot, "diff", "--name-only"],
-    ["git", "-C", repoRoot, "diff", "--cached", "--name-only"],
-    ["git", "-C", repoRoot, "ls-files", "--others", "--exclude-standard"]
-  ]
-  for (const cmd of cmds) {
+  const untracked = new Set<string>()
+  const diffCmds: ReadonlyArray<ReadonlyArray<string>> = mergeBase
+    ? [["git", "-C", repoRoot, "diff", "--name-only", mergeBase]]
+    : [
+        ["git", "-C", repoRoot, "diff", "--name-only"],
+        ["git", "-C", repoRoot, "diff", "--cached", "--name-only"]
+      ]
+  for (const cmd of diffCmds) {
     const res = await defaultExec(cmd, repoRoot).catch(() => ({ code: 1, stdout: "", stderr: "" }))
     if (res.code !== 0) continue
     for (const line of splitLines(res.stdout)) {
@@ -234,7 +260,19 @@ const listGitChangedAndUntracked = async (repoRoot: string): Promise<Array<strin
       if (trimmed) seen.add(trimmed.split(path.sep).join("/"))
     }
   }
-  return [...seen].sort()
+  const lsRes = await defaultExec(["git", "-C", repoRoot, "ls-files", "--others", "--exclude-standard"], repoRoot).catch(
+    () => ({ code: 1, stdout: "", stderr: "" })
+  )
+  if (lsRes.code === 0) {
+    for (const line of splitLines(lsRes.stdout)) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const norm = trimmed.split(path.sep).join("/")
+      seen.add(norm)
+      untracked.add(norm)
+    }
+  }
+  return { changed: [...seen].sort(), untracked }
 }
 
 /** Check matching files against scripts/finding_rules.json grep rules. */
@@ -252,8 +290,13 @@ export async function checkFindingRules(
   const rules = rawRules.map(validateFindingRule)
 
   const fileEntries: Array<{ readonly relPath: string; readonly content?: string }> = []
+  let mergeBase: string | null = null
+  let untrackedSet = new Set<string>()
   if (files === undefined) {
-    for (const rel of await listGitChangedAndUntracked(root)) {
+    mergeBase = await resolveMergeBase(root)
+    const listed = await listGitChangedAndUntracked(root, mergeBase)
+    untrackedSet = listed.untracked
+    for (const rel of listed.changed) {
       fileEntries.push({ relPath: rel })
     }
   } else if (Array.isArray(files)) {
@@ -276,12 +319,14 @@ export async function checkFindingRules(
 
   const contentCache = new Map<string, string | null>()
   const addedCache = new Map<string, string | null>()
-  const untrackedSet = files === undefined ? new Set(splitLines((await defaultExec(["git", "-C", root, "ls-files", "--others", "--exclude-standard"], root).catch(() => ({ code: 1, stdout: "", stderr: "" }))).stdout).map((s) => s.trim().split(path.sep).join("/")).filter(Boolean)) : new Set<string>()
   const readContent = async (entry: { readonly relPath: string; readonly content?: string }, scope: "added" | "file"): Promise<string | null> => {
     if (entry.content !== undefined) return entry.content
     if (scope === "added" && files === undefined && !untrackedSet.has(entry.relPath)) {
       if (addedCache.has(entry.relPath)) return addedCache.get(entry.relPath) ?? null
-      const diffRes = await defaultExec(["git", "-C", root, "diff", "-U0", "HEAD", "--", entry.relPath], root).catch(() => ({ code: 1, stdout: "", stderr: "" }))
+      const diffCmd = mergeBase
+        ? ["git", "-C", root, "diff", "-U0", mergeBase, "--", entry.relPath]
+        : ["git", "-C", root, "diff", "-U0", "--cached", "--", entry.relPath]
+      const diffRes = await defaultExec(diffCmd, root).catch(() => ({ code: 1, stdout: "", stderr: "" }))
       if (diffRes.code !== 0) { addedCache.set(entry.relPath, null); return null }
       const added = splitLines(diffRes.stdout).filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1)).join("\n")
       addedCache.set(entry.relPath, added)
@@ -337,59 +382,149 @@ const defaultRunEvals: RunEvalsFn = async (seedCasesPath) => {
   return runSelfHealingEvals(cases)
 }
 
-const verifyReplayScenario = async (scenarioDir: string): Promise<{ readonly ok: boolean; readonly detail: string }> => {
+export interface VerifyReplayScenarioOptions {
+  readonly gateDecide?: typeof gate.decide
+  readonly landDecide?: typeof land.decide
+}
+
+export interface VerifyReplayScenarioResult {
+  readonly ok: boolean
+  readonly detail: string
+  readonly flippedCount: number
+}
+
+interface ReplayExpectation {
+  readonly expected_decisions?: Record<string, Record<string, string>>
+  readonly must_not?: Record<string, Record<string, string | ReadonlyArray<string>>>
+  readonly expected_start?: {
+    readonly started?: ReadonlyArray<unknown>
+    readonly refused?: ReadonlyArray<unknown>
+  }
+  readonly props_ok?: boolean
+  readonly allowed_ts_diffs?: ReadonlyArray<string>
+}
+
+const VERDICT_EVENT_NAMES = new Set(["gate_verdict", "gate", "review"])
+
+const matchesSubset = (actualObj: unknown, expObj: unknown): boolean => {
+  if (typeof expObj !== "object" || expObj === null) return actualObj === expObj
+  if (typeof actualObj !== "object" || actualObj === null) return false
+  for (const [k, v] of Object.entries(expObj as Record<string, unknown>)) {
+    if (!matchesSubset((actualObj as Record<string, unknown>)[k], v)) return false
+  }
+  return true
+}
+
+/** Verify a replay scenario directory against expect.json and real gate-removal mutation. */
+export async function verifyReplayScenario(
+  scenarioDir: string,
+  opts?: VerifyReplayScenarioOptions
+): Promise<VerifyReplayScenarioResult> {
   const journalPath = path.join(scenarioDir, "journal.jsonl")
   const expectPath = path.join(scenarioDir, "expect.json")
   const content = await readFile(journalPath, "utf8")
   const stream = parseJournalStream(splitLines(content))
   const jstate = foldJournalState(stream)
   const targets = collectReplayTargets(jstate, stream)
-  if (targets.length === 0) {
-    return { ok: false, detail: `No replay targets found in ${journalPath}` }
+  const maxTs = stream.events.reduce((m, e) => (e.ts > m ? e.ts : m), -1)
+  const effNow = maxTs >= 0 ? maxTs + 1 : 0
+
+  const expected: ReplayExpectation | null = existsSync(expectPath)
+    ? (JSON.parse(await readFile(expectPath, "utf8")) as ReplayExpectation)
+    : null
+
+  if (targets.length === 0 && !expected?.expected_start) {
+    return { ok: false, detail: `No replay targets found in ${journalPath}`, flippedCount: 0 }
   }
 
-  const actual: Record<string, { readonly gate: string; readonly land: string }> = {}
-  let flippedToFail = false
+  const gateDecide = opts?.gateDecide ?? gate.decide
+  const landDecide = opts?.landDecide ?? land.decide
+
+  const actual: Record<
+    string,
+    { readonly gate: string; readonly fix: string; readonly land: string; readonly land_reason: string }
+  > = {}
+  let flippedCount = 0
   for (const { repo, pr, head, base } of targets) {
-    const g = gate.decide(stream.events, repo, pr, head, { base })
-    const l = land.decide(stream.events, repo, pr, { head, base })
-    actual[`${repo}#${pr}@${head}`] = { gate: g.verdict, land: l.action }
-    const mutatedGate = g.verdict === "PASS" ? "FAIL" : g.verdict
-    if (g.verdict === "PASS" && mutatedGate === "FAIL") flippedToFail = true
+    const g = gateDecide(stream.events, repo, pr, head, { base })
+    const f = fix.decide(stream.events, { repo, pr, head, base })
+    const l = landDecide(stream.events, repo, pr, { head, base })
+    const key = `${repo}#${pr}@${head}`
+    actual[key] = { gate: g.verdict, fix: f.action, land: l.action, land_reason: l.reason }
+    if (g.verdict === "PASS") {
+      const mutatedEvents = stream.events.filter(
+        (ev) => !(VERDICT_EVENT_NAMES.has(ev.event) && ev.repo === repo && ev.pr === pr && ev.head === head)
+      )
+      const mutatedGate = gateDecide(mutatedEvents, repo, pr, head, { base })
+      const mutatedLand = landDecide(mutatedEvents, repo, pr, { head, base })
+      if (mutatedGate.verdict === "PASS" || mutatedLand.action === "merge") {
+        return {
+          ok: false,
+          detail: `${key}: journal mutation did not invalidate PASS/merge (gate=${mutatedGate.verdict}, land=${mutatedLand.action})`,
+          flippedCount
+        }
+      }
+      flippedCount += 1
+    }
   }
 
-  if (existsSync(expectPath)) {
-    const expected = JSON.parse(await readFile(expectPath, "utf8")) as {
-      expected_decisions?: Record<string, Record<string, string>>
-      must_not?: Record<string, Record<string, string>>
-    }
+  if (expected) {
+    const allowedDiffs = new Set(expected.allowed_ts_diffs ?? [])
     for (const [key, exp] of Object.entries(expected.expected_decisions ?? {})) {
       const got = actual[key]
-      if (!got) return { ok: false, detail: `Missing expected target ${key}` }
-      if (exp.gate && got.gate !== exp.gate) {
-        return { ok: false, detail: `${key}: expected gate=${exp.gate}, got ${got.gate}` }
-      }
-      if (exp.land && got.land !== exp.land) {
-        return { ok: false, detail: `${key}: expected land=${exp.land}, got ${got.land}` }
+      if (!got) return { ok: false, detail: `Missing expected target ${key}`, flippedCount }
+      for (const field of ["gate", "fix", "land", "land_reason"] as const) {
+        const expVal = exp[field]
+        if (expVal !== undefined && !allowedDiffs.has(`${key}.${field}`) && got[field] !== expVal) {
+          return { ok: false, detail: `${key}: expected ${field}=${expVal}, got ${got[field]}`, flippedCount }
+        }
       }
     }
     for (const [key, forbidden] of Object.entries(expected.must_not ?? {})) {
       const got = actual[key]
       if (!got) continue
-      if (forbidden.gate && got.gate === forbidden.gate) {
-        return { ok: false, detail: `${key}: violated must_not gate=${forbidden.gate}` }
+      for (const field of ["gate", "fix", "land", "land_reason"] as const) {
+        const rawBad = forbidden[field]
+        if (rawBad === undefined) continue
+        const badList = Array.isArray(rawBad) ? rawBad : [rawBad]
+        if (badList.includes(got[field])) {
+          return { ok: false, detail: `${key}: violated must_not ${field}=${got[field]}`, flippedCount }
+        }
       }
-      if (forbidden.land && got.land === forbidden.land) {
-        return { ok: false, detail: `${key}: violated must_not land=${forbidden.land}` }
+    }
+    if (expected.expected_start) {
+      const startRes = start.ready({ events: stream.events, now: effNow })
+      const expStarted = expected.expected_start.started ?? []
+      if (startRes.start.length !== expStarted.length || !expStarted.every((e) => startRes.start.some((s) => matchesSubset(s, e)))) {
+        return {
+          ok: false,
+          detail: `expected_start.started mismatch: expected ${expStarted.length}, got ${startRes.start.length}`,
+          flippedCount
+        }
+      }
+      const expRefused = expected.expected_start.refused ?? []
+      if (startRes.refused.length !== expRefused.length || !expRefused.every((e) => startRes.refused.some((r) => matchesSubset(r, e)))) {
+        return {
+          ok: false,
+          detail: `expected_start.refused mismatch: expected ${expRefused.length}, got ${startRes.refused.length}`,
+          flippedCount
+        }
+      }
+    }
+    if (typeof expected.props_ok === "boolean") {
+      const pRes = props.check(stream.events, { now: effNow })
+      const pOk = props.propsOk(pRes)
+      if (pOk !== expected.props_ok) {
+        return { ok: false, detail: `expected props_ok=${expected.props_ok}, got ${pOk}`, flippedCount }
       }
     }
   }
 
-  if (!flippedToFail) {
-    return { ok: false, detail: "gate-pass-flip mutation did not flip a PASS decision" }
+  return {
+    ok: true,
+    detail: `Verified ${targets.length} target(s) in ${path.basename(scenarioDir)}`,
+    flippedCount
   }
-
-  return { ok: true, detail: `Verified ${targets.length} target(s) in ${path.basename(scenarioDir)}` }
 }
 
 const firstLine = (s: string): string => {
@@ -526,15 +661,37 @@ export async function runCheckSuite(opts: RunCheckSuiteOptions): Promise<CheckSu
     })
   )
 
-  const scenarioDir = path.join(repoRoot, "coordinator", "replay", "scenarios", "gate-pass-flip")
-  const scenarioJournal = path.join(scenarioDir, "journal.jsonl")
-  if (opts.full || existsSync(scenarioJournal)) {
+  const scenariosRoot = path.join(repoRoot, "coordinator", "replay", "scenarios")
+  if (opts.full || existsSync(scenariosRoot)) {
     checks.push(
       await runTimedCheck("replay_scenarios", async () => {
-        if (!existsSync(scenarioJournal)) {
-          return { ok: false, detail: `Missing replay scenario journal: ${scenarioJournal}` }
+        if (!existsSync(scenariosRoot)) {
+          return { ok: false, detail: `Missing replay scenarios directory: ${scenariosRoot}` }
         }
-        return verifyReplayScenario(scenarioDir)
+        const entries = await readdir(scenariosRoot, { withFileTypes: true }).catch(() => [])
+        const scenarioDirs = entries
+          .filter((e) => e.isDirectory())
+          .map((e) => e.name)
+          .sort()
+          .map((name) => path.join(scenariosRoot, name))
+          .filter((dir) => existsSync(path.join(dir, "journal.jsonl")))
+        if (scenarioDirs.length === 0) {
+          return { ok: false, detail: `No replay scenario journals found under ${scenariosRoot}` }
+        }
+        let totalFlipped = 0
+        for (const dir of scenarioDirs) {
+          const res = await verifyReplayScenario(dir)
+          if (!res.ok) return { ok: false, detail: `${path.basename(dir)}: ${res.detail}` }
+          totalFlipped += res.flippedCount
+        }
+        if (totalFlipped < 1) {
+          return { ok: false, detail: "No PASS->non-PASS journal mutation flip verified across replay scenarios" }
+        }
+        return {
+          ok: true,
+          detail: `Verified ${scenarioDirs.length} scenario(s), ${totalFlipped} PASS->non-PASS mutation flip(s)`,
+          data: { scenarios: scenarioDirs.map((d) => path.basename(d)), flippedCount: totalFlipped }
+        }
       })
     )
   }

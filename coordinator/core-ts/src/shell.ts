@@ -1,6 +1,7 @@
 import { appendFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Cause, Duration, Effect, Exit, Fiber, Ref, Schema } from "effect"
+import { makeAcpAdapter } from "./acp"
 import * as fix from "./fix"
 import * as gate from "./gate"
 import { appendEvent, type JournalValidationError, type JournalWriteError } from "./journal"
@@ -43,6 +44,7 @@ export interface T3LaunchRequest {
   readonly activityId: string; readonly kind: ActivityKind; readonly repo: string; readonly pr: number | null
   readonly ticket: number | null; readonly head: string | null; readonly base: string | null
   readonly model: string | null; readonly brief: string | null; readonly dryRun: boolean
+  readonly runner?: string | null; readonly cwd?: string | null
 }
 export interface T3LaunchResult { readonly threadId: string; readonly runId: string; readonly status: "started" | "ok" | "failed"; readonly summary?: string }
 export interface GhCheckRequest {
@@ -237,7 +239,7 @@ export interface T3SessionStatus {
 export interface T3Adapter {
   readonly name: string
   readonly list: (signal?: AbortSignal) => Promise<Record<string, T3SessionStatus>>
-  readonly start: (req: { readonly attempt: string; readonly title: string; readonly brief: string; readonly runtimeMode?: string; readonly projectId?: string | null; readonly modelSelection?: UnknownRecord | null; readonly workspaceStrategy?: UnknownRecord | null }, signal?: AbortSignal) => Promise<string>
+  readonly start: (req: { readonly attempt: string; readonly title: string; readonly brief: string; readonly runtimeMode?: string; readonly projectId?: string | null; readonly modelSelection?: UnknownRecord | null; readonly workspaceStrategy?: UnknownRecord | null; readonly kind?: string; readonly repo?: string | null; readonly ticket?: number | null; readonly pr?: number | null; readonly head?: string | null; readonly cwd?: string | null }, signal?: AbortSignal) => Promise<string>
   readonly send: (sessionId: string, text: string, requestId?: string | null, signal?: AbortSignal) => Promise<string>
   readonly status: (sessionId: string, signal?: AbortSignal) => Promise<T3SessionStatus>
   readonly stop: (sessionId: string, signal?: AbortSignal) => Promise<string>
@@ -409,12 +411,25 @@ export async function syncBoardFile(boardPath: string, cards: ReadonlyArray<Boar
   }
 }
 
-export function makeRealAdapters(opts?: { readonly journalPath: string; readonly ghBin?: string; readonly t3Bin?: string; readonly repoDir?: string }): ShellAdapters {
+export function makeRealAdapters(opts?: { readonly journalPath: string; readonly ghBin?: string; readonly t3Bin?: string; readonly repoDir?: string; readonly acpStateDir?: string; readonly acpInboxDir?: string; readonly acpStatePath?: string; readonly acpRunner?: string }): ShellAdapters {
   const t3 = makeT3Adapter({ t3Bin: opts?.t3Bin })
+  const acp = makeAcpAdapter({ stateDir: opts?.acpStateDir, inboxDir: opts?.acpInboxDir, statePath: opts?.acpStatePath, runnerName: opts?.acpRunner })
   return {
     t3Launch: async (req, signal) => {
       if (req.dryRun) return { threadId: `t3-${req.activityId}`, runId: `run-${req.activityId}`, status: "ok", summary: "dry-run" }
-      const tid = await t3.start({ attempt: req.activityId, title: `${req.kind} ${req.repo}#${req.pr ?? req.ticket ?? 0}`, brief: req.brief ?? `${req.kind} ${req.repo}#${req.pr ?? req.ticket ?? 0}`, modelSelection: req.model ? { model: req.model } : null }, signal)
+      const launcher = req.runner === "acp" ? acp : t3
+      const tid = await launcher.start({
+        attempt: req.activityId,
+        title: `${req.kind} ${req.repo}#${req.pr ?? req.ticket ?? 0}`,
+        brief: req.brief ?? `${req.kind} ${req.repo}#${req.pr ?? req.ticket ?? 0}`,
+        kind: req.kind,
+        repo: req.repo,
+        ticket: req.ticket,
+        pr: req.pr,
+        head: req.head,
+        cwd: req.cwd ?? null,
+        modelSelection: req.model ? { model: req.model } : null
+      }, signal)
       return { threadId: tid, runId: tid, status: "started" }
     },
     ghCheck: async (req, signal) => {

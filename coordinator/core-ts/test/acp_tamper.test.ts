@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Schema } from "effect"
@@ -7,16 +7,20 @@ import {
   ACPRunner,
   ACPSupervisor,
   AcpError,
+  AcpSession,
   buildAcpLaunchCommand,
   isPidAlive,
   loadAcpRegistry,
+  makeAcpAdapter,
+  resolveAcpConfigPath,
   serveAcpSupervisor,
   type AcpJob,
   type AcpRunnerSpec
 } from "../src/acp"
 import { JournalEventSchema } from "../src/events.generated"
-import { journalTargetFile } from "../src/shell"
-import { checkGateTamper, resolveRepoRunner, verifyWorktreeDelivery } from "../src/tamper"
+import { DEFAULT_BUILDER_HOME } from "../src/sandbox"
+import { journalTargetFile, makeRealAdapters, type T3LaunchResult } from "../src/shell"
+import { checkGateTamper, verifyWorktreeDelivery } from "../src/tamper"
 
 const tempDirs: Array<string> = []
 const activeRunners: Array<ACPRunner> = []
@@ -48,7 +52,7 @@ const decodeJournalEvent = Schema.decodeUnknownSync(JournalEventSchema)
 function writeFakeAgentScript(dir: string): string {
   const scriptPath = path.join(dir, "fake_acp_agent.py")
   const source = `#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import json, os, signal, subprocess, sys
 
 mode = os.environ.get("FAKE_ACP_MODE", "finish")
 env_dump_path = os.environ.get("FAKE_ACP_ENV_DUMP")
@@ -89,14 +93,11 @@ for raw in sys.stdin:
     log_rpc(msg)
     method = msg.get("method")
     mid = msg.get("id")
-    params = msg.get("params") or {}
 
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": session_id, "modes": {"currentModeId": "ask"}}})
-    elif method == "session/load":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": params.get("sessionId") or session_id, "modes": {"currentModeId": "yolo"}}})
     elif method == "session/set_mode":
         send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
     elif method == "session/prompt":
@@ -104,10 +105,11 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial before crash"}}}})
             sys.stdout.flush()
             sys.exit(42)
-        if mode == "hang_until_cancel" or mode == "orphan_child":
+        if mode == "hang_until_cancel" or mode == "orphan_child" or mode == "stay_open_after_turn":
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}}}})
+            if mode == "stay_open_after_turn":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
-        # Test server-initiated permission request + rejected fs request before finishing
         send({"jsonrpc": "2.0", "id": 9001, "method": "session/request_permission", "params": {"sessionId": session_id, "options": [{"optionId": "deny", "kind": "reject"}, {"optionId": "allow_once", "kind": "allow_once"}]}})
         perm_resp = json.loads(sys.stdin.readline())
         log_rpc({"perm_resp": perm_resp})
@@ -121,6 +123,9 @@ for raw in sys.stdin:
         if mode == "hang_until_cancel":
             send({"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "cancelled"}})
             break
+
+if mode == "stay_open_after_turn":
+    log_rpc({"stdin_eof": True})
 `
   writeFileSync(scriptPath, source, "utf8")
   chmodSync(scriptPath, 0o755)
@@ -153,12 +158,18 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 40
   throw new Error(`Timed out after ${timeoutMs}ms`)
 }
 
-describe("acp.ts registry & launch command", () => {
-  test("loads coordinator/config/acp_runners.json and expands ~ paths", () => {
+describe("acp.ts registry, config resolution, isolation & launch command", () => {
+  test("loads coordinator/config/acp_runners.json with only claude enabled and expands ~ paths", () => {
+    const cfgPath = resolveAcpConfigPath()
+    expect(cfgPath.endsWith(path.join("coordinator", "config", "acp_runners.json"))).toBe(true)
+    expect(existsSync(cfgPath)).toBe(true)
+
     const reg = loadAcpRegistry()
     expect(Object.keys(reg)).toEqual(expect.arrayContaining(["antigravity", "claude", "cursor", "codex"]))
-    expect(reg.antigravity?.mode).toBe("yolo")
     expect(reg.claude?.mode).toBe("bypassPermissions")
+    expect(reg.claude?.enabled).toBe(true)
+    expect(reg.antigravity?.enabled).toBe(false)
+    expect(reg.cursor?.enabled).toBe(false)
     expect(reg.codex?.enabled).toBe(false)
 
     const launch = buildAcpLaunchCommand(reg.antigravity!, makeJob())
@@ -168,10 +179,10 @@ describe("acp.ts registry & launch command", () => {
     )
   })
 
-  test("strips secret env vars, sets COORDINATOR_ROLE=gate on gate/review, supports isolateCommand & ssh m1", () => {
+  test("strips secret env vars via stripSecretEnv, sets COORDINATOR_ROLE=gate, expands runnerHome & skips isDir under isolateCommand", () => {
     const spec: AcpRunnerSpec = {
-      command: "claude-agent-acp",
-      args: ["--stdio"],
+      command: "~/.local/bin/claude-agent-acp",
+      args: ["--config", "~/.claude/cfg.json"],
       env: { SAFE_VAR: "~/work", MY_SECRET: "should_drop", ANTHROPIC_KEY: "drop" }
     }
     const baseEnv = {
@@ -186,44 +197,133 @@ describe("acp.ts registry & launch command", () => {
       COORDINATOR_ROLE: "stale-role"
     }
 
-    const buildLaunch = buildAcpLaunchCommand(spec, makeJob({ kind: "build" }), {
+    const builderWorktree = "/Users/agent-builder/worktrees/nonexistent-700-dir"
+    let receivedJob: AcpJob | null | undefined
+    const buildLaunch = buildAcpLaunchCommand(spec, makeJob({ kind: "build", cwd: builderWorktree }), {
       baseEnv,
-      isolateCommand: (argv, cwd) => ["sandbox-exec", "-D", cwd, "--", ...argv]
+      isolateCommand: (argv, cwd, job) => {
+        receivedJob = job
+        return ["sudo", "-u", "agent-builder", "--cwd", cwd, "--", ...argv]
+      }
     })
-    expect(buildLaunch.argv.slice(0, 3)).toEqual(["sandbox-exec", "-D", process.cwd()])
-    expect(buildLaunch.argv.slice(3)).toEqual(["--", "claude-agent-acp", "--stdio"])
+    expect(receivedJob?.attempt).toBe("build:shyamsivakumar/mac-ops#42:a1")
+    expect(buildLaunch.cwd).toBe("/")
+    expect(buildLaunch.argv).toEqual([
+      "sudo",
+      "-u",
+      "agent-builder",
+      "--cwd",
+      builderWorktree,
+      "--",
+      path.join(DEFAULT_BUILDER_HOME, ".local/bin/claude-agent-acp"),
+      "--config",
+      path.join(DEFAULT_BUILDER_HOME, ".claude/cfg.json")
+    ])
     expect(buildLaunch.env.PATH).toBe("/usr/bin:/bin")
-    expect(buildLaunch.env.SAFE_VAR).toBe(path.join(os.homedir(), "work"))
+    expect(buildLaunch.env.SAFE_VAR).toBe(path.join(DEFAULT_BUILDER_HOME, "work"))
     expect(buildLaunch.env.COORDINATOR_ROLE).toBeUndefined()
     for (const k of Object.keys(buildLaunch.env)) {
-      expect(k).not.toMatch(/(?:API_KEY|TOKEN|SECRET|^ANTHROPIC_|^OPENAI_|^GEMINI_|^GOOGLE_API|^CODEX_API)/i)
+      expect(k).not.toMatch(/(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i)
     }
 
-    const gateLaunch = buildAcpLaunchCommand(spec, makeJob({ kind: "gate", taskType: "review" }), { baseEnv })
-    expect(gateLaunch.env.COORDINATOR_ROLE).toBe("gate")
+    const customHomeLaunch = buildAcpLaunchCommand(spec, makeJob({ kind: "gate", taskType: "review" }), {
+      baseEnv,
+      runnerHome: "/tmp/custom-runner-home",
+      isolateCommand: (argv, cwd) => ["wrap", cwd, ...argv]
+    })
+    expect(customHomeLaunch.env.COORDINATOR_ROLE).toBe("gate")
+    expect(customHomeLaunch.env.SAFE_VAR).toBe("/tmp/custom-runner-home/work")
+    expect(customHomeLaunch.argv.slice(2)).toEqual([
+      "/tmp/custom-runner-home/.local/bin/claude-agent-acp",
+      "--config",
+      "/tmp/custom-runner-home/.claude/cfg.json"
+    ])
+  })
 
-    const iosLaunch = buildAcpLaunchCommand(
-      { command: "claude-agent-acp", env: { SAFE_VAR: "ok" } },
-      makeJob({ kind: "gate", taskType: "ios", workspace: "m1" }),
-      { baseEnv }
+  test("ACPRunner rejects enabled:false explicit runner and selects enabled fallback (preferring claude)", async () => {
+    const dir = makeTempDir()
+    const script = writeFakeAgentScript(dir)
+    const rpcDump = path.join(dir, "rpc.jsonl")
+
+    const runnerWithDisabled = new ACPRunner({
+      name: "acp",
+      logDir: path.join(dir, "logs"),
+      baseEnv: { PATH: process.env.PATH, FAKE_ACP_RPC_DUMP: rpcDump, FAKE_ACP_SID: "acp-fb-1" },
+      registry: {
+        antigravity: { command: ["python3", script], enabled: false },
+        cursor: { command: ["python3", script], enabled: false },
+        codex: { command: ["python3", script], enabled: false },
+        claude: { command: ["python3", script], enabled: true }
+      }
+    })
+    activeRunners.push(runnerWithDisabled)
+
+    await expect(runnerWithDisabled.start(makeJob({ runner: "codex" }))).rejects.toMatchObject({
+      code: "runner_disabled"
+    })
+    await expect(runnerWithDisabled.start(makeJob({ runner: "antigravity" }))).rejects.toMatchObject({
+      code: "runner_disabled"
+    })
+
+    // Fallback when job.runner is generic "acp" picks enabled "claude"
+    const sid = await runnerWithDisabled.start(
+      makeJob({ runner: "acp", modelSelection: { instanceId: "claudeAgent", model: "opus" } })
     )
-    expect(iosLaunch.remote).toBe(true)
-    expect(iosLaunch.cwd).toBeUndefined()
-    expect(iosLaunch.argv).toEqual(["ssh", "m1", "env", "SAFE_VAR=ok", "COORDINATOR_ROLE=gate", "claude-agent-acp"])
+    expect(sid).toBe("acp-fb-1")
+    expect(runnerWithDisabled.getSessionMeta(sid)?.runner).toBe("claude")
+    await waitFor(() => (runnerWithDisabled.drainEnded().length > 0 ? true : null))
 
-    expect(() =>
-      buildAcpLaunchCommand(
-        { command: "claude-agent-acp" },
-        makeJob({ taskType: "ios", extra: { host: "-oProxyCommand=evil" } })
-      )
-    ).toThrow(AcpError)
-    expect(() =>
-      buildAcpLaunchCommand({ command: "bad;cmd" }, makeJob({ taskType: "ios" }))
-    ).toThrow(AcpError)
+    // When claude is also disabled, picks first remaining enabled runner
+    const fallbackRunner = new ACPRunner({
+      name: "acp",
+      logDir: path.join(dir, "logs2"),
+      baseEnv: { PATH: process.env.PATH, FAKE_ACP_SID: "acp-fb-2" },
+      registry: {
+        claude: { command: ["python3", script], enabled: false },
+        custom_enabled: { command: ["python3", script], enabled: true }
+      }
+    })
+    activeRunners.push(fallbackRunner)
+    const sid2 = await fallbackRunner.start(makeJob({ runner: "acp", modelSelection: null }))
+    expect(fallbackRunner.getSessionMeta(sid2)?.runner).toBe("custom_enabled")
+    await waitFor(() => (fallbackRunner.drainEnded().length > 0 ? true : null))
+  })
+
+  test("ACPRunner isolateCommand passes target worktree to session/new while spawning from /", async () => {
+    const dir = makeTempDir()
+    const script = writeFakeAgentScript(dir)
+    const rpcDump = path.join(dir, "rpc.jsonl")
+    const pwdDump = path.join(dir, "pwd.txt")
+    const fakeBuilderPath = path.join(dir, "nonexistent-builder-worktree")
+    const runnerWrapper = path.join(dir, "wrap.sh")
+    writeFileSync(
+      runnerWrapper,
+      `#!/bin/sh\npwd > "${pwdDump}"\nshift\nexec "$@"\n`,
+      "utf8"
+    )
+    chmodSync(runnerWrapper, 0o755)
+
+    const runner = new ACPRunner({
+      name: "fake",
+      logDir: path.join(dir, "logs"),
+      baseEnv: { PATH: process.env.PATH, FAKE_ACP_RPC_DUMP: rpcDump, FAKE_ACP_SID: "acp-iso-1" },
+      isolateCommand: (argv, cwd) => [runnerWrapper, cwd, ...argv],
+      registry: { fake: { command: ["python3", script] } }
+    })
+    activeRunners.push(runner)
+
+    const sid = await runner.start(makeJob({ cwd: fakeBuilderPath }))
+    expect(sid).toBe("acp-iso-1")
+    await waitFor(() => (runner.drainEnded().length > 0 ? true : null))
+
+    expect(readFileSync(pwdDump, "utf8").trim()).toBe("/")
+    const rpcs = readFileSync(rpcDump, "utf8").trim().split("\n").map((l) => JSON.parse(l))
+    const newRpc = rpcs.find((r) => r.method === "session/new")
+    expect(newRpc?.params?.cwd).toBe(fakeBuilderPath)
   })
 })
 
-describe("ACPRunner stdio JSON-RPC lifecycle", () => {
+describe("ACPRunner stdio JSON-RPC lifecycle & killPid teardown", () => {
   test("start -> streamed updates -> end_turn -> job_ended finished + log file + capability/env checks", async () => {
     const dir = makeTempDir()
     const script = writeFakeAgentScript(dir)
@@ -304,15 +404,102 @@ describe("ACPRunner stdio JSON-RPC lifecycle", () => {
     expect(fsResp?.error?.code).toBe(-32601)
   })
 
-  test("stop -> session/cancel -> stopped + process group killed (zero orphan children)", async () => {
+  test("AcpSession.finish() closes stdin, invokes killPid, and leaks zero processes", async () => {
     const dir = makeTempDir()
     const script = writeFakeAgentScript(dir)
     const rpcDump = path.join(dir, "rpc.jsonl")
-    const childPidFile = path.join(dir, "child.pid")
+    const killedPids: Array<number> = []
 
     const runner = new ACPRunner({
       name: "fake",
       logDir: path.join(dir, "logs"),
+      killPid: async (pid) => {
+        killedPids.push(pid)
+        try {
+          process.kill(-pid, "SIGTERM")
+        } catch {
+          try {
+            process.kill(pid, "SIGTERM")
+          } catch {
+            // Ignore.
+          }
+        }
+      },
+      baseEnv: {
+        PATH: process.env.PATH,
+        FAKE_ACP_MODE: "stay_open_after_turn",
+        FAKE_ACP_RPC_DUMP: rpcDump,
+        FAKE_ACP_SID: "acp-finish-kill-1"
+      },
+      registry: { fake: { command: ["python3", script] } }
+    })
+    activeRunners.push(runner)
+
+    const sid = await runner.start(makeJob())
+    const pid = runner.getSessionPid(sid)!
+    expect(isPidAlive(pid)).toBe(true)
+
+    const ended = await waitFor(() => {
+      const batch = runner.drainEnded()
+      return batch.length > 0 ? batch : null
+    })
+    expect(ended[0]?.data?.outcome).toBe("finished")
+    expect(killedPids).toContain(pid)
+    await Bun.sleep(30)
+    expect(isPidAlive(pid)).toBe(false)
+
+    // Direct AcpSession.finish() call also closes stdin & invokes killPid
+    const directKilled: Array<number> = []
+    const proc = Bun.spawn(["python3", "-c", "import sys, time\nsys.stdin.read()\ntime.sleep(60)"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+      detached: true
+    })
+    const directEnded: Array<ReturnType<typeof decodeJournalEvent>> = []
+    const sess = new AcpSession(
+      "acp-direct-1",
+      "fake",
+      proc,
+      path.join(dir, "direct-logs"),
+      makeJob(),
+      dir,
+      directEnded as never,
+      async (kpid) => {
+        directKilled.push(kpid)
+        try {
+          process.kill(-kpid, "SIGTERM")
+        } catch {
+          // Ignore.
+        }
+      }
+    )
+    expect(isPidAlive(proc.pid)).toBe(true)
+    await sess.finish("finished")
+    await sess.readerDone
+    expect(directKilled).toEqual([proc.pid])
+    expect(isPidAlive(proc.pid)).toBe(false)
+    expect(directEnded).toHaveLength(1)
+  })
+
+  test("stop -> session/cancel -> stopped + killPid invoked + process group killed (zero orphan children)", async () => {
+    const dir = makeTempDir()
+    const script = writeFakeAgentScript(dir)
+    const rpcDump = path.join(dir, "rpc.jsonl")
+    const childPidFile = path.join(dir, "child.pid")
+    const killedPids: Array<number> = []
+
+    const runner = new ACPRunner({
+      name: "fake",
+      logDir: path.join(dir, "logs"),
+      killPid: async (pid) => {
+        killedPids.push(pid)
+        try {
+          process.kill(-pid, "SIGTERM")
+        } catch {
+          // Ignore.
+        }
+      },
       baseEnv: {
         PATH: process.env.PATH,
         FAKE_ACP_MODE: "orphan_child",
@@ -336,6 +523,7 @@ describe("ACPRunner stdio JSON-RPC lifecycle", () => {
 
     const res = await runner.stop(sid)
     expect(res).toBe("stopped")
+    expect(killedPids).toContain(parentPid)
     await Bun.sleep(50)
     expect(isPidAlive(parentPid)).toBe(false)
     expect(isPidAlive(grandchildPid)).toBe(false)
@@ -374,90 +562,92 @@ describe("ACPRunner stdio JSON-RPC lifecycle", () => {
   })
 })
 
-describe("ACPSupervisor persistence, reconcile, poll, and serve", () => {
-  test("reconcile() reattaches live session via session/load and emits dead_session failed for dead PID", async () => {
+describe("ACPSupervisor failStaleSessions, file inbox, makeAcpAdapter & shell routing", () => {
+  test("failStaleSessions kills stale live PIDs, emits validated supervisor_restarted failed events, and clears acp-supervisor.json", async () => {
     const dir = makeTempDir()
-    const script = writeFakeAgentScript(dir)
     const stateDir = path.join(dir, "state")
     const logDir = path.join(dir, "logs")
     const journalDir = path.join(dir, "journal")
-    const rpcDump = path.join(dir, "rpc.jsonl")
+    const statePath = path.join(stateDir, "acp-supervisor.json")
+    const killedPids: Array<number> = []
 
-    const sup1 = new ACPSupervisor({
-      stateDir,
-      logDir,
-      journalDir,
-      baseEnv: {
-        PATH: process.env.PATH,
-        FAKE_ACP_MODE: "hang_until_cancel",
-        FAKE_ACP_RPC_DUMP: rpcDump,
-        FAKE_ACP_SID: "acp-live-1"
-      },
-      registry: { fake: { command: ["python3", script] } }
-    })
-    activeSupervisors.push(sup1)
-
-    const liveSid = await sup1.start(makeJob({ attempt: "build:shyamsivakumar/mac-ops#9:a1" }))
-    const livePid = sup1.runner.getSessionPid(liveSid)!
-    expect(existsSync(sup1.statePath)).toBe(true)
-
-    // Inject a second persisted record whose PID is guaranteed dead
+    const staleLive = Bun.spawn(["sleep", "60"], { stdout: "ignore", stderr: "ignore", detached: true })
     const deadProc = Bun.spawn(["true"], { stdout: "ignore", stderr: "ignore" })
     await deadProc.exited
-    const stateRaw = JSON.parse(readFileSync(sup1.statePath, "utf8")) as {
-      version: number
-      supervisor_pid: number
-      updated_at: number
-      sessions: Record<string, unknown>
-    }
-    stateRaw.sessions["acp-dead-1"] = {
-      session_id: "acp-dead-1",
-      runner: "fake",
-      pid: deadProc.pid,
-      cwd: dir,
-      attempt: "gate:shyamsivakumar/mac-ops#10:a1",
-      kind: "gate",
-      repo: "shyamsivakumar/mac-ops",
-      ticket: 10,
-      pr: 10,
-      head: "b".repeat(40),
-      model: "opus",
-      title: "Dead gate",
-      started_at: Date.now() / 1000
-    }
-    writeFileSync(sup1.statePath, JSON.stringify(stateRaw), "utf8")
 
-    // New supervisor instance reconciles from disk
-    const sup2 = new ACPSupervisor({
+    mkdirSync(stateDir, { recursive: true })
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        supervisor_pid: 999999,
+        updated_at: Date.now() / 1000,
+        sessions: {
+          "acp-stale-live": {
+            session_id: "acp-stale-live",
+            runner: "claude",
+            pid: staleLive.pid,
+            cwd: dir,
+            attempt: "build:shyamsivakumar/mac-ops#9:a1",
+            kind: "build",
+            repo: "shyamsivakumar/mac-ops",
+            ticket: 9,
+            pr: null,
+            head: "a".repeat(40),
+            model: "opus",
+            title: "Stale live build",
+            started_at: Date.now() / 1000
+          },
+          "acp-stale-dead": {
+            session_id: "acp-stale-dead",
+            runner: "claude",
+            pid: deadProc.pid,
+            cwd: dir,
+            attempt: "gate:shyamsivakumar/mac-ops#10:a1",
+            kind: "gate",
+            repo: "shyamsivakumar/mac-ops",
+            ticket: 10,
+            pr: 10,
+            head: "b".repeat(40),
+            model: "opus",
+            title: "Stale dead gate",
+            started_at: Date.now() / 1000
+          }
+        }
+      }),
+      "utf8"
+    )
+
+    const sup = new ACPSupervisor({
       stateDir,
       logDir,
       journalDir,
-      baseEnv: {
-        PATH: process.env.PATH,
-        FAKE_ACP_MODE: "finish",
-        FAKE_ACP_RPC_DUMP: rpcDump,
-        FAKE_ACP_SID: "acp-live-1"
-      },
-      registry: { fake: { command: ["python3", script] } }
+      killPid: async (pid) => {
+        killedPids.push(pid)
+        try {
+          process.kill(-pid, "SIGTERM")
+        } catch {
+          // Ignore.
+        }
+      }
     })
-    activeSupervisors.push(sup2)
+    activeSupervisors.push(sup)
 
-    const rec = await sup2.reconcile()
-    expect(rec.reattached).toEqual(["acp-live-1"])
-    expect(rec.failed).toEqual(["acp-dead-1"])
-    expect(rec.events).toHaveLength(1)
-    expect(rec.events[0]?.data).toMatchObject({
-      session: "acp-dead-1",
-      outcome: "failed"
-    })
-    expect(String(rec.events[0]?.data?.reason ?? "")).toContain("dead_session")
-
-    // Old live process should have been replaced cleanly (no orphan left behind)
+    const res = await sup.failStaleSessions()
+    expect(res.failed).toEqual(["acp-stale-live", "acp-stale-dead"])
+    expect(res.events).toHaveLength(2)
+    expect(killedPids).toEqual([staleLive.pid])
     await Bun.sleep(50)
-    expect(isPidAlive(livePid)).toBe(false)
+    expect(isPidAlive(staleLive.pid)).toBe(false)
 
-    const rpcs = readFileSync(rpcDump, "utf8").trim().split("\n").map((l) => JSON.parse(l))
-    expect(rpcs.some((r) => r.method === "session/load" && r.params?.sessionId === "acp-live-1")).toBe(true)
+    for (const ev of res.events) {
+      const decoded = decodeJournalEvent(ev)
+      expect(decoded.event).toBe("job_ended")
+      expect(decoded.data).toMatchObject({ outcome: "failed", reason: "supervisor_restarted" })
+    }
+
+    const cleared = JSON.parse(readFileSync(statePath, "utf8")) as { sessions: Record<string, unknown> }
+    expect(cleared.sessions).toEqual({})
 
     const expectedJournal = journalTargetFile(journalDir, Date.now() / 1000)
     expect(existsSync(expectedJournal)).toBe(true)
@@ -465,25 +655,178 @@ describe("ACPSupervisor persistence, reconcile, poll, and serve", () => {
       .trim()
       .split("\n")
       .map((l) => decodeJournalEvent(JSON.parse(l)))
-    expect(rows.some((r) => r.event === "job_ended" && r.thread === "acp-dead-1" && r.data?.outcome === "failed")).toBe(
-      true
-    )
+    expect(rows.some((r) => r.thread === "acp-stale-live" && r.data?.reason === "supervisor_restarted")).toBe(true)
+    expect(rows.some((r) => r.thread === "acp-stale-dead" && r.data?.reason === "supervisor_restarted")).toBe(true)
+  })
 
-    // Test serveAcpSupervisor clean shutdown via AbortSignal
-    const controller = new AbortController()
-    setTimeout(() => controller.abort(), 80)
-    const serveRes = await serveAcpSupervisor({
-      stateDir: path.join(dir, "serve-state"),
+  test("makeAcpAdapter -> acp-inbox/ -> ACPSupervisor.drainInbox() + poll() -> acp-supervisor.json -> validated job_ended roundtrip", async () => {
+    const dir = makeTempDir()
+    const script = writeFakeAgentScript(dir)
+    const stateDir = path.join(dir, "state")
+    const inboxDir = path.join(stateDir, "acp-inbox")
+    const logDir = path.join(dir, "logs")
+    const journalDir = path.join(dir, "journal")
+
+    const adapter = makeAcpAdapter({ stateDir, runnerName: "fake" })
+    const sid = await adapter.start({
+      attempt: "build:shyamsivakumar/mac-ops#2215:a1",
+      kind: "build",
+      title: "MO-2215 roundtrip",
+      brief: "Run inbox roundtrip",
+      repo: "shyamsivakumar/mac-ops",
+      ticket: 2215,
+      pr: null,
+      head: "c".repeat(40),
+      cwd: dir,
+      modelSelection: { instanceId: "fake", model: "opus" }
+    })
+    expect(sid).toMatch(/^acp-[0-9a-f]{16}$/)
+
+    // Before supervisor drains inbox, adapter.list() and status() reflect queued session
+    const queuedList = await adapter.list()
+    expect(queuedList[sid]).toMatchObject({
+      sessionId: sid,
+      status: "queued",
+      active: true,
+      settled: false,
+      isLive: true,
+      runner: "fake"
+    })
+    expect((await adapter.status(sid)).status).toBe("queued")
+
+    // Start supervisor in hang_until_cancel mode first so we can verify live acp-supervisor.json + send + stop,
+    // and then a second finish-mode roundtrip via serveAcpSupervisor
+    const rpcDump = path.join(dir, "rpc.jsonl")
+    const sup = new ACPSupervisor({
+      stateDir,
       logDir,
       journalDir,
-      pollIntervalMs: 50,
-      signal: controller.signal
+      baseEnv: {
+        PATH: process.env.PATH,
+        FAKE_ACP_MODE: "hang_until_cancel",
+        FAKE_ACP_RPC_DUMP: rpcDump,
+        FAKE_ACP_SID: "agent-internal-999"
+      },
+      registry: { fake: { command: ["python3", script] } }
     })
-    expect(serveRes).toEqual({ reattached: [], failed: [], events: [] })
+    activeSupervisors.push(sup)
+
+    await sup.drainInbox()
+    // Inbox file claimed and deleted
+    expect(readdirSync(inboxDir).filter((f) => f.endsWith(".json"))).toEqual([])
+    // Supervisor state persists external deterministic sessionId
+    const stateAfterStart = JSON.parse(readFileSync(sup.statePath, "utf8")) as {
+      sessions: Record<string, { session_id: string; pid: number }>
+    }
+    expect(stateAfterStart.sessions[sid]?.session_id).toBe(sid)
+    expect((await adapter.list())[sid]?.status).toBe("running")
+    expect((await adapter.status(sid)).status).toBe("running")
+
+    // Send & stop via adapter -> inbox -> drainInbox
+    await adapter.send(sid, "follow up instructions", "req-1")
+    await adapter.stop(sid)
+    await sup.drainInbox()
+    const endedEvents = await sup.poll()
+    expect(endedEvents).toHaveLength(1)
+    const stopEv = decodeJournalEvent(endedEvents[0])
+    expect(stopEv.event).toBe("job_ended")
+    expect(stopEv.thread).toBe(sid)
+    expect(stopEv.data).toMatchObject({
+      session: sid,
+      outcome: "stopped"
+    })
+
+    // acp-supervisor.json is empty again and status() throws for unknown session
+    const stateAfterStop = JSON.parse(readFileSync(sup.statePath, "utf8")) as { sessions: Record<string, unknown> }
+    expect(stateAfterStop.sessions).toEqual({})
+    await expect(adapter.status(sid)).rejects.toThrow()
+
+    // Full serveAcpSupervisor loop roundtrip: makeRealAdapters(runner: "acp") -> finish -> validated job_ended
+    const real = makeRealAdapters({
+      journalPath: journalDir,
+      acpStateDir: stateDir,
+      acpRunner: "fake"
+    })
+    const launchRes = (await real.t3Launch(
+      {
+        activityId: "build:shyamsivakumar/mac-ops#2216:a1",
+        kind: "build",
+        repo: "shyamsivakumar/mac-ops",
+        pr: null,
+        ticket: 2216,
+        head: "d".repeat(40),
+        base: "main",
+        model: "opus",
+        brief: "Implement via shell adapter",
+        dryRun: false,
+        runner: "acp",
+        cwd: dir
+      },
+      new AbortController().signal
+    )) as T3LaunchResult
+    expect(launchRes.status).toBe("started")
+    const sid2 = launchRes.threadId
+    expect(sid2).toMatch(/^acp-[0-9a-f]{16}$/)
+
+    const polledBatches: Array<unknown> = []
+    const controller = new AbortController()
+    const servePromise = serveAcpSupervisor({
+      stateDir,
+      logDir,
+      journalDir,
+      pollIntervalMs: 30,
+      signal: controller.signal,
+      baseEnv: {
+        PATH: process.env.PATH,
+        FAKE_ACP_MODE: "finish",
+        FAKE_ACP_SID: "agent-internal-1000"
+      },
+      registry: { fake: { command: ["python3", script] } },
+      onPoll: (batch) => {
+        polledBatches.push(...batch)
+        if (batch.some((e) => e.thread === sid2)) controller.abort()
+      }
+    })
+    const staleRes = await servePromise
+    expect(staleRes.failed).toEqual([])
+    expect(polledBatches.length).toBeGreaterThanOrEqual(1)
+
+    const journalFile = journalTargetFile(journalDir, Date.now() / 1000)
+    const journalRows = readFileSync(journalFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => decodeJournalEvent(JSON.parse(l)))
+    const finishedRow = journalRows.find((r) => r.thread === sid2 && r.event === "job_ended")
+    expect(finishedRow).toBeDefined()
+    expect(finishedRow?.data).toMatchObject({
+      session: sid2,
+      outcome: "finished",
+      final: "Hello ACP!"
+    })
+
+    // Start failure inside drainInbox emits validated job_ended failed with matching thread
+    const disabledSid = await adapter.start({
+      attempt: "build:shyamsivakumar/mac-ops#2217:a1",
+      kind: "build",
+      title: "Disabled runner test",
+      brief: "Should fail closed"
+    })
+    const supFail = new ACPSupervisor({
+      stateDir,
+      logDir,
+      journalDir,
+      registry: { fake: { command: ["python3", script], enabled: false } }
+    })
+    activeSupervisors.push(supFail)
+    const failEmitted = await supFail.drainInbox()
+    expect(failEmitted).toHaveLength(1)
+    const failDecoded = decodeJournalEvent(failEmitted[0])
+    expect(failDecoded.thread).toBe(disabledSid)
+    expect(failDecoded.data).toMatchObject({ session: disabledSid, outcome: "failed" })
   })
 })
 
-describe("tamper.ts #2215 gate tamper check, repo runner switch, and worktree delivery", () => {
+describe("tamper.ts #2215 gate tamper check and worktree delivery", () => {
   test("checkGateTamper passes clean snapshot and voids PASS on head/state/label/merge/commit mutations", () => {
     const headA = "a".repeat(40)
     const headB = "b".repeat(40)
@@ -534,29 +877,7 @@ describe("tamper.ts #2215 gate tamper check, repo runner switch, and worktree de
     expect(decodeJournalEvent(mutatedMeta.events[0]).event).toBe("gate_tampered")
   })
 
-  test("resolveRepoRunner resolves repo override, per-kind buildRunner/gateRunner, models fallback, and t3 default", () => {
-    const config = {
-      repos: {
-        "shyamsivakumar/mac-ops": { runner: "acp" },
-        "shyamsivakumar/scrapers": { runner: "t3", buildRunner: "acp", gateRunner: "claude" }
-      }
-    }
-    const models = {
-      build: [{ id: "neon", runner: "acp", selection: { instanceId: "antigravity", model: "gemini-4-neon" } }],
-      review: [{ id: "opus", runner: "t3", selection: { instanceId: "claudeAgent", model: "opus" } }]
-    }
-
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/mac-ops", "build")).toBe("acp")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/mac-ops", "gate")).toBe("acp")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/scrapers", "build")).toBe("acp")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/scrapers", "gate")).toBe("claude")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/scrapers", "fix")).toBe("t3")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/unknown-repo", "build")).toBe("acp")
-    expect(resolveRepoRunner(config, models, "shyamsivakumar/unknown-repo", "gate")).toBe("t3")
-    expect(resolveRepoRunner({}, {}, "shyamsivakumar/unknown-repo", "build")).toBe("t3")
-  })
-
-  test("verifyWorktreeDelivery verifies clean commits, catches dirty tree, zero commits, and disallowed paths", async () => {
+  test("verifyWorktreeDelivery catches modified tracked file on line 1 of git status --porcelain (' M foo.txt'), zero commits, and disallowed paths", async () => {
     const repoDir = makeTempDir("coord-wt-test-")
     const git = (args: ReadonlyArray<string>) => {
       const res = Bun.spawnSync(["git", "-C", repoDir, ...args], { stdout: "pipe", stderr: "pipe" })
@@ -570,8 +891,9 @@ describe("tamper.ts #2215 gate tamper check, repo runner switch, and worktree de
     git(["config", "user.email", "builder@example.com"])
     git(["config", "user.name", "Agent Builder"])
     mkdirSync(path.join(repoDir, "src"), { recursive: true })
+    writeFileSync(path.join(repoDir, "foo.txt"), "initial\n", "utf8")
     writeFileSync(path.join(repoDir, "src", "index.ts"), "export const v = 1\n", "utf8")
-    git(["add", "src/index.ts"])
+    git(["add", "foo.txt", "src/index.ts"])
     git(["commit", "-m", "init"])
 
     // Zero commits ahead of main
@@ -607,12 +929,12 @@ describe("tamper.ts #2215 gate tamper check, repo runner switch, and worktree de
     expect(disallowedRes.disallowedFiles).toEqual(["src/index.ts"])
     expect(disallowedRes.reasons).toContain("disallowed_paths")
 
-    // Dirty uncommitted change
-    writeFileSync(path.join(repoDir, "src", "untracked.ts"), "export const dirty = true\n", "utf8")
-    const dirtyRes = await verifyWorktreeDelivery({ worktree: repoDir, baseRef: "main" })
-    expect(dirtyRes.ok).toBe(false)
-    expect(dirtyRes.clean).toBe(false)
-    expect(dirtyRes.dirtyFiles).toContain("src/untracked.ts")
-    expect(dirtyRes.reasons).toContain("dirty_worktree")
+    // Unstaged modification to tracked file on line 1 of `git status --porcelain` (" M foo.txt")
+    writeFileSync(path.join(repoDir, "foo.txt"), "modified unstaged\n", "utf8")
+    const modifiedRes = await verifyWorktreeDelivery({ worktree: repoDir, baseRef: "main" })
+    expect(modifiedRes.ok).toBe(false)
+    expect(modifiedRes.clean).toBe(false)
+    expect(modifiedRes.dirtyFiles).toEqual(["foo.txt"])
+    expect(modifiedRes.reasons).toContain("dirty_worktree")
   })
 })

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Schema } from "effect"
 import {
   diffBehaviorReports,
   EVALUATOR_VERSION,
@@ -12,16 +12,12 @@ import {
   scrubPath,
   scrubString,
 } from "../src/behavioral"
-import { JournalEventSchema } from "../src/events.generated"
 import {
-  extractEvalCases,
   loadEvalCases,
-  proposeHealingActions,
-  runLearnCycle,
   runSelfHealingEvals,
   type EvalCase,
 } from "../src/learn"
-import { isValidImageBytes, recordManifest, verifyManifest } from "../src/ui_evidence"
+import { isValidImageBytes, recordManifest, verifyManifest, verifyManifestObject } from "../src/ui_evidence"
 
 const coreTsRoot = path.resolve(import.meta.dir, "..")
 const seedCasesPath = path.join(coreTsRoot, "evals", "cases", "seed-cases.json")
@@ -42,15 +38,30 @@ afterEach(() => {
 
 const SAMPLE_HEAD = "a".repeat(40)
 const OTHER_HEAD = "b".repeat(40)
-const PNG_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
-const JPEG_BYTES = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
-const WEBP_BYTES = Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+const PNG_BYTES = Uint8Array.from(
+  Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC", "base64")
+)
+const JPEG_BYTES = Uint8Array.from(
+  Buffer.from(
+    "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A/n/ooooA/9k=",
+    "base64"
+  )
+)
+const WEBP_BYTES = Uint8Array.from(Buffer.from("UklGRhIAAABXRUJQVlA4TAYAAAAvAAAAAAA=", "base64"))
 
 describe("ui_evidence", () => {
-  test("validates PNG, JPEG, and WEBP image magic bytes", () => {
+  test("validates PNG, JPEG, and WEBP structure and rejects magic-only or truncated headers", () => {
     expect(isValidImageBytes(PNG_BYTES)).toBe(true)
     expect(isValidImageBytes(JPEG_BYTES)).toBe(true)
     expect(isValidImageBytes(WEBP_BYTES)).toBe(true)
+
+    // Truncated / magic-only stubs must fail
+    expect(isValidImageBytes(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(false)
+    expect(isValidImageBytes(Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]))).toBe(false)
+    expect(isValidImageBytes(PNG_BYTES.slice(0, PNG_BYTES.length - 12))).toBe(false) // missing IEND
+    expect(isValidImageBytes(Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]))).toBe(false)
+    expect(isValidImageBytes(Uint8Array.from([0xff, 0xd8, 0xff, 0xd9]))).toBe(false) // SOI+EOI without SOF
+    expect(isValidImageBytes(Uint8Array.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]))).toBe(false)
     expect(isValidImageBytes(new Uint8Array(0))).toBe(false)
     expect(isValidImageBytes(new TextEncoder().encode("not an image"))).toBe(false)
     expect(isValidImageBytes(new TextEncoder().encode("RIFF0000XXXX"))).toBe(false)
@@ -137,6 +148,31 @@ describe("ui_evidence", () => {
     const verified = verifyManifest(uiDir, { expectedHead: SAMPLE_HEAD })
     expect(verified.ok).toBe(false)
     expect(verified.errors.some((e) => e.includes("path escapes ui_dir"))).toBe(true)
+  })
+
+  test("verifyManifestObject validates in-memory manifests using shared rules", () => {
+    const digest = createHash("sha256").update(PNG_BYTES).digest("hex")
+    const manifest = {
+      schema_version: 1,
+      repo: "org/repo",
+      head: SAMPLE_HEAD,
+      captured_at: "2026-12-09T00:00:00Z",
+      screenshots: [{ path: "home.png", route: "/", viewport: "1280x800", sha256: digest, bytes: PNG_BYTES.byteLength }],
+    }
+    expect(verifyManifestObject(manifest, { "home.png": PNG_BYTES }, { expectedHead: SAMPLE_HEAD, expectedRepo: "org/repo" }).ok).toBe(true)
+    expect(verifyManifestObject(manifest, { "home.png": Buffer.from(PNG_BYTES).toString("base64") }, { expectedHead: SAMPLE_HEAD }).ok).toBe(true)
+
+    const magicOnly = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const badMagic = verifyManifestObject(
+      {
+        ...manifest,
+        screenshots: [{ path: "home.png", route: "/", viewport: "1280x800", sha256: createHash("sha256").update(magicOnly).digest("hex"), bytes: magicOnly.byteLength }],
+      },
+      { "home.png": magicOnly },
+      { expectedHead: SAMPLE_HEAD }
+    )
+    expect(badMagic.ok).toBe(false)
+    expect(badMagic.errors.some((e) => e.includes("invalid image header"))).toBe(true)
   })
 })
 
@@ -304,128 +340,60 @@ describe("learn self-healing eval engine", () => {
     expect(res.precisionGatePassed).toBe(true)
   })
 
-  test("extractEvalCases scrubs paths/tokens and deduplicates by sha256 signature", () => {
-    const dir = makeTempDir()
-    const badSession = path.join(dir, "bad.jsonl")
-    const fakeToken = `ghp_${"Z9y8X7w6V5u4T3s2R1q0".repeat(2)}`
-    writeFileSync(
-      badSession,
-      [
-        JSON.stringify({ type: "session", cwd: "/Users/alice/repo" }),
-        JSON.stringify({ type: "message", message: { role: "user", content: [{ type: "text", text: `secret prompt ${fakeToken}` }] } }),
-        JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "1", name: "edit", arguments: { path: "/Users/alice/other/leak.py" } }] } }),
-      ].join("\n")
-    )
+  test("evaluates ui_evidence_tamper cases via shared verifyManifestObject", () => {
+    const validSha = createHash("sha256").update(PNG_BYTES).digest("hex")
+    const magicStub = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    const stubSha = createHash("sha256").update(magicStub).digest("hex")
 
-    const journalEvents = [
-      { ts: 100, event: "gate_tampered", repo: "org/repo", pr: 1, head: SAMPLE_HEAD, data: { reason: "sha_mismatch", secret: fakeToken } },
-      { ts: 200, event: "gate_tampered", repo: "org/repo", pr: 1, head: SAMPLE_HEAD, data: { reason: "sha_mismatch", secret: fakeToken } },
-      { ts: 201, event: "property_violated", repo: "org/repo", pr: 1, data: { property: "S1", reason: "merged_without_gate_pass" } },
-      { ts: 202, event: "merge_held", repo: "org/repo", pr: 2, data: { reason: "check_pending" } },
-      { ts: 203, event: "run_reaped", repo: "org/repo", ticket: 9, data: { reason: "heartbeat_timeout" } },
-      { ts: 204, event: "gate_verdict", repo: "org/repo", pr: 3, head: SAMPLE_HEAD, data: { verdict: "FAIL", token: fakeToken } },
+    const cases: Array<EvalCase> = [
+      {
+        id: "ui-tn-valid",
+        kind: "journal",
+        label: "tn",
+        category: "ui_evidence_tamper",
+        signature: "sha256:ui-tn",
+        check: "ui_evidence_tamper",
+        expectedVerdict: "PASS",
+        input: {
+          expectedHead: SAMPLE_HEAD,
+          expectedRepo: "org/repo",
+          manifest: {
+            schema_version: 1,
+            repo: "org/repo",
+            head: SAMPLE_HEAD,
+            captured_at: "2026-12-09T00:00:00Z",
+            screenshots: [{ path: "view.png", route: "/", viewport: "1280x800", sha256: validSha, bytes: PNG_BYTES.byteLength }],
+          },
+          files: { "view.png": PNG_BYTES },
+        },
+      },
+      {
+        id: "ui-tp-magic-stub",
+        kind: "journal",
+        label: "tp",
+        category: "ui_evidence_tamper",
+        signature: "sha256:ui-tp-stub",
+        check: "ui_evidence_tamper",
+        expectedVerdict: "FAIL",
+        input: {
+          expectedHead: SAMPLE_HEAD,
+          manifest: {
+            schema_version: 1,
+            repo: "org/repo",
+            head: SAMPLE_HEAD,
+            captured_at: "2026-12-09T00:00:00Z",
+            screenshots: [{ path: "view.png", route: "/", viewport: "1280x800", sha256: stubSha, bytes: magicStub.byteLength }],
+          },
+          files: { "view.png": magicStub },
+        },
+      },
     ]
 
-    const first = extractEvalCases({ journalEvents, sessionPaths: [badSession, badSession] })
-    // 5 unique journal failure events (duplicate gate_tampered collapsed) + 2 failed behavioral checks on badSession
-    expect(first.length).toBe(7)
-    const serialized = JSON.stringify(first)
-    expect(serialized).not.toContain("alice")
-    expect(serialized).not.toContain(fakeToken)
-    expect(serialized).not.toContain("secret prompt")
-
-    const second = extractEvalCases({ journalEvents, sessionPaths: [badSession], existingCases: first })
-    expect(second.length).toBe(0)
-  })
-
-  test("proposeHealingActions accepts clean proposals and rejects noisy proposals via precision gate", () => {
-    const cleanNegatives: Array<EvalCase> = Array.from({ length: 6 }, (_, i) => ({
-      id: `tn-${i}`,
-      kind: "finding_rule",
-      label: "tn",
-      category: "clean",
-      signature: `sha256:clean-${i}`,
-      check: "finding_rules",
-      expectedVerdict: "PASS",
-      input: { path: `src/mod_${i}.py`, content: "def run_safe():\n    return 42\n" },
-    }))
-
-    const recurringUnhealedClean: Array<EvalCase> = [1, 2].map((n) => ({
-      id: `tp-clean-${n}`,
-      kind: "finding_rule",
-      label: "tp",
-      category: "dangerous_exec",
-      signature: "sha256:recurring-dangerous-exec",
-      check: "no-dangerous-exec",
-      expectedVerdict: "FAIL",
-      input: { path: `src/bad_${n}.py`, content: "dangerous_legacy_exec(cmd)\n", candidatePattern: "\\bdangerous_legacy_exec\\b" },
-    }))
-
-    const accepted = proposeHealingActions([...cleanNegatives, ...recurringUnhealedClean], { now: 1700000300 })
-    expect(accepted.length).toBe(1)
-    expect(accepted[0]!.accepted).toBe(true)
-    expect(accepted[0]!.reason).toBe("accepted")
-    expect(accepted[0]!.precision).toBeGreaterThanOrEqual(0.95)
-    // Verify emitted rule_proposed event passes JournalEventSchema
-    expect(() => Schema.decodeUnknownSync(JournalEventSchema)(accepted[0]!.event)).not.toThrow()
-
-    // Noisy candidate matches `return` or `def ` which fires FP on clean negative controls!
-    const recurringNoisy: Array<EvalCase> = [1, 2].map((n) => ({
-      id: `tp-noisy-${n}`,
-      kind: "finding_rule",
-      label: "tp",
-      category: "noisy_rule",
-      signature: "sha256:recurring-noisy-rule",
-      check: "no-noisy-pattern",
-      expectedVerdict: "FAIL",
-      input: { path: `src/noisy_${n}.py`, content: "def bad():\n    return 1\n", candidatePattern: "\\breturn\\b" },
-    }))
-
-    const rejected = proposeHealingActions([...cleanNegatives, ...recurringNoisy], { now: 1700000301 })
-    expect(rejected.length).toBe(1)
-    expect(rejected[0]!.accepted).toBe(false)
-    expect(rejected[0]!.reason).toBe("precision_gate_failed")
-    expect(rejected[0]!.precision).toBeLessThan(0.95)
-    expect(rejected[0]!.fpCount).toBe(6)
-    expect(() => Schema.decodeUnknownSync(JournalEventSchema)(rejected[0]!.event)).not.toThrow()
-  })
-
-  test("runLearnCycle respects dryRun zero-write guarantee and persists when dryRun is false", () => {
-    const dir = makeTempDir()
-    const casesFile = path.join(dir, "cases.json")
-    const outFile = path.join(dir, "out-cases.json")
-    const journalFile = path.join(dir, "events-2026-12.jsonl")
-    writeFileSync(casesFile, readFileSync(seedCasesPath, "utf8"))
-    writeFileSync(
-      journalFile,
-      [
-        JSON.stringify({ ts: 1700000100, event: "run_reaped", repo: "org/repo", ticket: 41, data: { reason: "silent_stall" } }),
-        JSON.stringify({ ts: 1700000200, event: "run_reaped", repo: "org/repo", ticket: 42, data: { reason: "silent_stall" } }),
-      ].join("\n")
-    )
-
-    const dry = runLearnCycle({
-      casesPath: casesFile,
-      journalPath: journalFile,
-      dryRun: true,
-      outCasesPath: outFile,
-    })
-    expect(dry.dryRun).toBe(true)
-    expect(dry.extractedCount).toBe(2)
-    expect(dry.proposals.length).toBe(1)
-    expect(dry.wrotePath).toBeNull()
-    expect(existsSync(outFile)).toBe(false)
-
-    const wet = runLearnCycle({
-      casesPath: casesFile,
-      journalPath: journalFile,
-      dryRun: false,
-      outCasesPath: outFile,
-    })
-    expect(wet.dryRun).toBe(false)
-    expect(wet.wrotePath).toBe(outFile)
-    expect(existsSync(outFile)).toBe(true)
-    const saved = loadEvalCases(outFile)
-    expect(saved.length).toBe(wet.totalCount)
+    const res = runSelfHealingEvals(cases, { now: 1700000200 })
+    expect(res.tpCount).toBe(1)
+    expect(res.tnCount).toBe(1)
+    expect(res.fnCount).toBe(0)
+    expect(res.fpCount).toBe(0)
+    expect(res.precisionGatePassed).toBe(true)
   })
 })

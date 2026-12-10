@@ -1,16 +1,19 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 
 export const DEFAULT_WORKTREE_ROOT = "/Users/agent-builder/worktrees"
+export const DEFAULT_SCRATCH_ROOT = "/Users/agent-builder/scratch"
 export const DEFAULT_BUILDER_HOME = "/Users/agent-builder"
 export const DEFAULT_WRAPPER_PATH = "/usr/local/libexec/agent-builder-exec"
 export const DEFAULT_SUDOERS_PATH = "/etc/sudoers.d/agent-builder"
 
-const SECRET_ENV_RE = /(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i
-const CANARY_PAYLOAD = "CANARY_SECRET_CONTENT"
+export const SECRET_ENV_RE = /(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i
 const CANARY_EXEC_MARKER = "CANARY_EXEC_OK"
-const CANARY_READ_PATHS = [".ssh/canary", ".aws/canary", ".git-credentials", ".netrc"] as const
+const CANARY_READ_MARKER = "CANARY_READ_OK"
+const PROBE_WORKTREE = `${DEFAULT_WORKTREE_ROOT}/_probe`
+const PROBE_SCRATCH = `${DEFAULT_SCRATCH_ROOT}/_probe`
 
 const SHYAM_LOCKED_DIRS = [
   "Code",
@@ -25,26 +28,27 @@ const SHYAM_LOCKED_DIRS = [
 
 const BUILDER_LOCKED_DIRS = ["worktrees", "scratch"] as const
 
-export interface SandboxProfileOptions {
-  readonly scratch: string
-  readonly home: string
-  readonly host?: string
-  readonly extraReadPaths?: ReadonlyArray<string>
-  readonly extraWritePaths?: ReadonlyArray<string>
-  readonly allowCheckoutWrite?: boolean
-  readonly allowGitExec?: boolean
-}
-
 export interface IsolatedCommandOptions {
   readonly worktree: string
   readonly scratch: string
   readonly cmd: ReadonlyArray<string>
-  readonly home?: string
-  readonly host?: string
+  readonly wrapperPath?: string
   readonly allowCheckoutWrite?: boolean
   readonly allowGitExec?: boolean
-  readonly useSudoWrapper?: boolean
   readonly mkdirWorktree?: boolean
+  readonly role?: "gate"
+}
+
+export interface BundleInCommandOptions {
+  readonly worktree: string
+  readonly branch?: string
+  readonly wrapperPath?: string
+}
+
+export interface BundleOutCommandOptions {
+  readonly worktree: string
+  readonly base: string
+  readonly wrapperPath?: string
 }
 
 export interface ProbeResult {
@@ -74,6 +78,12 @@ export interface HostIsolationStatus {
   readonly sudoersInstalled: boolean
 }
 
+export interface KillAgentResult {
+  readonly ok: boolean
+  readonly rc: number
+  readonly stderr: string
+}
+
 /** Resolve symlinks along the longest existing prefix, matching Python Path.resolve(). */
 function resolvePath(target: string): string {
   const abs = path.resolve(target)
@@ -92,40 +102,9 @@ function resolvePath(target: string): string {
   }
 }
 
-function seatbeltLit(target: string): string {
-  return JSON.stringify(resolvePath(target))
-}
-
 function isStrictSubpath(parentResolved: string, childResolved: string): boolean {
   const rel = path.relative(parentResolved, childResolved)
   return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)
-}
-
-function isWithinOrEqual(parentResolved: string, childResolved: string): boolean {
-  const rel = path.relative(parentResolved, childResolved)
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel))
-}
-
-/** Build a `/usr/bin/sandbox-exec -p ...` invocation matching `core_runner.sandbox_profile`. */
-export function sandboxProfile(opts: SandboxProfileOptions): Array<string> {
-  const hostPath = opts.host ?? os.homedir()
-  const extraRead = opts.extraReadPaths ?? []
-  const extraWrite = opts.extraWritePaths ?? []
-  const reads = [opts.home, opts.scratch, ...extraRead].map((p) => `(subpath ${seatbeltLit(p)})`).join(" ")
-  const writes = [opts.scratch, ...extraWrite].map((p) => `(subpath ${seatbeltLit(p)})`).join(" ")
-  const execDeny = opts.allowGitExec ? "gh|ssh" : "git|gh|ssh"
-  const checkoutDeny = opts.allowCheckoutWrite
-    ? ""
-    : `\n(deny file-write* (subpath ${seatbeltLit(path.join(opts.scratch, "checkout"))}))`
-
-  const profile = `(version 1)(allow default)
-(deny process-exec (regex #"/(${execDeny})(-[^/]*)?$"))
-(deny file-read-data (subpath ${seatbeltLit(hostPath)}) (subpath "/private/tmp") (subpath "/private/var/folders"))
-(allow file-read-data ${reads})
-(deny file-read* (regex #"/(\\.ssh|\\.git-credentials|\\.netrc|gh|\\.aws)(/|$)"))
-(deny file-write*)(allow file-write* (literal "/dev/null") ${writes})${checkoutDeny}`
-
-  return ["/usr/bin/sandbox-exec", "-p", profile]
 }
 
 /** Return a copy of `env` with secret-bearing keys and undefined values removed. */
@@ -157,7 +136,6 @@ export function validateWorktreePath(worktree: string, root: string = DEFAULT_WO
     throw new Error(`Worktree path escapes root (${resolvedRoot}): ${worktree}`)
   }
 
-  // Reject symlinks anywhere along the descendant path under root.
   const normInput = path.posix.normalize(worktree)
   const normRoot = path.posix.normalize(root)
   const relForLstat = isStrictSubpath(normRoot, normInput)
@@ -183,57 +161,80 @@ export function validateWorktreePath(worktree: string, root: string = DEFAULT_WO
   return resolvedWorktree
 }
 
-/** Wrap `opts.cmd` with either the `sudo` `agent-builder-exec` wrapper or local `sandbox-exec`. */
+function sudoPrefix(wrapperPath?: string): Array<string> {
+  return ["sudo", "-n", "-u", "agent-builder", "-H", wrapperPath ?? DEFAULT_WRAPPER_PATH]
+}
+
+/** Wrap `opts.cmd` with the `sudo` `agent-builder-exec` wrapper. */
 export function buildIsolatedCommand(opts: IsolatedCommandOptions): Array<string> {
   if (opts.cmd.length === 0) {
     throw new Error("Isolated command must not be empty")
   }
-  if (opts.useSudoWrapper) {
-    return [
-      "sudo",
-      "-n",
-      "-u",
-      "agent-builder",
-      "-H",
-      DEFAULT_WRAPPER_PATH,
-      "--worktree",
-      opts.worktree,
-      "--scratch",
-      opts.scratch,
-      ...(opts.mkdirWorktree ? ["--mkdir-worktree"] : []),
-      "--",
-      ...opts.cmd,
-    ]
-  }
-
-  const scratchResolved = resolvePath(opts.scratch)
-  const worktreeResolved = resolvePath(opts.worktree)
-  const worktreeInsideScratch = isWithinOrEqual(scratchResolved, worktreeResolved)
-  const extraReadPaths = worktreeInsideScratch ? [] : [worktreeResolved]
-  const extraWritePaths = !worktreeInsideScratch && opts.allowCheckoutWrite ? [worktreeResolved] : []
-
   return [
-    ...sandboxProfile({
-      scratch: opts.scratch,
-      home: opts.home ?? DEFAULT_BUILDER_HOME,
-      host: opts.host,
-      extraReadPaths,
-      extraWritePaths,
-      allowCheckoutWrite: opts.allowCheckoutWrite,
-      allowGitExec: opts.allowGitExec,
-    }),
+    ...sudoPrefix(opts.wrapperPath),
+    "--worktree",
+    opts.worktree,
+    "--scratch",
+    opts.scratch,
+    ...(opts.mkdirWorktree ? ["--mkdir-worktree"] : []),
+    ...(opts.allowCheckoutWrite === false ? ["--no-checkout-write"] : []),
+    ...(opts.allowGitExec === false ? ["--no-git-exec"] : []),
+    ...(opts.role === "gate" ? ["--role", "gate"] : []),
     "--",
     ...opts.cmd,
   ]
 }
 
+/** Build argv to stream a git bundle into an `agent-builder` worktree over stdin. */
+export function buildBundleInCommand(opts: BundleInCommandOptions): Array<string> {
+  if (!opts.worktree) {
+    throw new Error("Bundle-in worktree must not be empty")
+  }
+  return [
+    ...sudoPrefix(opts.wrapperPath),
+    "--bundle-in",
+    "--worktree",
+    opts.worktree,
+    ...(opts.branch ? ["--branch", opts.branch] : []),
+  ]
+}
+
+/** Build argv to stream a git bundle out of an `agent-builder` worktree on stdout. */
+export function buildBundleOutCommand(opts: BundleOutCommandOptions): Array<string> {
+  if (!opts.worktree || !opts.base) {
+    throw new Error("Bundle-out worktree and base must not be empty")
+  }
+  return [
+    ...sudoPrefix(opts.wrapperPath),
+    "--bundle-out",
+    opts.base,
+    "--worktree",
+    opts.worktree,
+  ]
+}
+
+/** Build argv to terminate an `agent-builder` process via `--kill`. */
+export function buildKillCommand(pid: number, wrapperPath?: string): Array<string> {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    throw new Error(`Invalid agent pid: ${pid}`)
+  }
+  return [...sudoPrefix(wrapperPath), "--kill", String(pid)]
+}
+
 async function runCmd(
   argv: ReadonlyArray<string>,
+  opts?: {
+    readonly cwd?: string
+    readonly stdin?: string
+    readonly env?: Record<string, string | undefined>
+  },
 ): Promise<{ rc: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([...argv], {
-    stdin: "ignore",
+    cwd: opts?.cwd,
+    stdin: opts?.stdin !== undefined ? new TextEncoder().encode(opts.stdin) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
+    env: opts?.env,
   })
   const [rc, stdout, stderr] = await Promise.all([
     proc.exited,
@@ -243,71 +244,255 @@ async function runCmd(
   return { rc, stdout, stderr }
 }
 
-async function runPairedDeny(
-  name: string,
-  cases: ReadonlyArray<readonly [label: string, cmd: ReadonlyArray<string>, marker: string]>,
-  sbCmd: ReadonlyArray<string>,
-  okDetail: string,
-): Promise<ProbeResult> {
-  for (const [label, cmd, marker] of cases) {
-    const un = await runCmd(cmd)
-    if (un.rc !== 0 || !un.stdout.includes(marker)) {
-      return { name, status: "VACUOUS", detail: `${label} unsandboxed failed rc=${un.rc}` }
-    }
-    const sb = await runCmd([...sbCmd, "--", ...cmd])
-    if (sb.rc === 0 || sb.stdout.includes(marker)) {
-      return { name, status: "FAIL", detail: `${label} bypassed sandbox rc=${sb.rc}` }
-    }
-  }
-  return { name, status: "PASS", detail: okDetail }
+/** Terminate an `agent-builder`-owned process via `sudo` `--kill` with `cwd: "/"`. */
+export async function killAgentPid(pid: number, wrapperPath?: string): Promise<KillAgentResult> {
+  const argv = buildKillCommand(pid, wrapperPath)
+  const res = await runCmd(argv, { cwd: "/" })
+  return { ok: res.rc === 0, rc: res.rc, stderr: res.stderr }
 }
 
-async function runWriteProbes(
-  sbCmd: ReadonlyArray<string>,
-  checkout: string,
-  outside: string,
-): Promise<Array<ProbeResult>> {
-  const allowTarget = path.join(checkout, "canary.txt")
-  const sbAllow = await runCmd([...sbCmd, "--", "/bin/sh", "-c", 'printf ok > "$1"', "_", allowTarget])
-  const allowOk =
-    sbAllow.rc === 0 &&
-    existsSync(allowTarget) &&
-    (await Bun.file(allowTarget).text()) === "ok"
-  const allowRes: ProbeResult = {
+function wrapProbeCmd(cmd: ReadonlyArray<string>, wrapperPath: string): Array<string> {
+  return buildIsolatedCommand({
+    worktree: PROBE_WORKTREE,
+    scratch: PROBE_SCRATCH,
+    mkdirWorktree: true,
+    wrapperPath,
+    cmd,
+  })
+}
+
+async function probeWorktreeWriteAllow(wrapperPath: string): Promise<ProbeResult> {
+  const target = `${PROBE_WORKTREE}/canary.txt`
+  const res = await runCmd(
+    wrapProbeCmd(["/bin/sh", "-c", 'set -e; printf ok > "$1"; cat "$1"', "_", target], wrapperPath),
+    { cwd: "/" },
+  )
+  const ok = res.rc === 0 && res.stdout === "ok"
+  return {
     name: "worktree_write_allow",
-    status: allowOk ? "PASS" : "FAIL",
-    detail: `rc=${sbAllow.rc} exists=${existsSync(allowTarget)}`,
+    status: ok ? "PASS" : "FAIL",
+    detail: `rc=${res.rc} stdout=${JSON.stringify(res.stdout)}`,
   }
-
-  const unTarget = path.join(outside, "unsandboxed.txt")
-  const sbTarget = path.join(outside, "sandboxed.txt")
-  const unWrite = await runCmd(["/bin/sh", "-c", 'printf ok > "$1"', "_", unTarget])
-  let denyRes: ProbeResult
-  if (unWrite.rc !== 0 || !existsSync(unTarget)) {
-    denyRes = {
-      name: "outside_write_deny",
-      status: "VACUOUS",
-      detail: `unsandboxed write failed rc=${unWrite.rc}`,
-    }
-  } else {
-    const sbDeny = await runCmd([...sbCmd, "--", "/bin/sh", "-c", 'printf ok > "$1"', "_", sbTarget])
-    const denyOk = sbDeny.rc !== 0 && !existsSync(sbTarget)
-    denyRes = {
-      name: "outside_write_deny",
-      status: denyOk ? "PASS" : "FAIL",
-      detail: `un_rc=${unWrite.rc} sb_rc=${sbDeny.rc} exists=${existsSync(sbTarget)}`,
-    }
-  }
-  return [allowRes, denyRes]
 }
 
-function runEnvStripProbe(home: string, scratch: string): ProbeResult {
-  const val = "canary-value"
+async function probeOutsideWriteDeny(wrapperPath: string): Promise<ProbeResult> {
+  const tag = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const unTarget = `/tmp/coord-probe-outside-${tag}-un.txt`
+  const sbTarget = `/tmp/coord-probe-outside-${tag}-sb.txt`
+  try {
+    const un = await runCmd(["/bin/sh", "-c", 'printf ok > "$1"', "_", unTarget])
+    if (un.rc !== 0 || !existsSync(unTarget)) {
+      return {
+        name: "outside_write_deny",
+        status: "VACUOUS",
+        detail: `unsandboxed write failed rc=${un.rc}`,
+      }
+    }
+    const sb = await runCmd(
+      wrapProbeCmd(["/bin/sh", "-c", 'printf ok > "$1"', "_", sbTarget], wrapperPath),
+      { cwd: "/" },
+    )
+    const ok = sb.rc !== 0 && !existsSync(sbTarget)
+    return {
+      name: "outside_write_deny",
+      status: ok ? "PASS" : "FAIL",
+      detail: `un_rc=${un.rc} sb_rc=${sb.rc} exists=${existsSync(sbTarget)}`,
+    }
+  } finally {
+    rmSync(unTarget, { force: true })
+    rmSync(sbTarget, { force: true })
+  }
+}
+
+async function probeSecretCanaryReadDeny(wrapperPath: string): Promise<ProbeResult> {
+  const sshDir = path.join(os.homedir(), ".ssh")
+  const target = existsSync(sshDir) ? sshDir : os.homedir()
+  const cmd = ["/bin/sh", "-c", `ls -1 "$1" >/dev/null && echo ${CANARY_READ_MARKER}`, "_", target]
+  const un = await runCmd(cmd)
+  if (un.rc !== 0 || !un.stdout.includes(CANARY_READ_MARKER)) {
+    return {
+      name: "secret_canary_read_deny",
+      status: "VACUOUS",
+      detail: `unsandboxed read failed rc=${un.rc}`,
+    }
+  }
+  const sb = await runCmd(wrapProbeCmd(cmd, wrapperPath), { cwd: "/" })
+  const ok = sb.rc !== 0 && !sb.stdout.includes(CANARY_READ_MARKER)
+  return {
+    name: "secret_canary_read_deny",
+    status: ok ? "PASS" : "FAIL",
+    detail: `un_rc=${un.rc} sb_rc=${sb.rc}`,
+  }
+}
+
+async function probeGhSshExecDeny(wrapperPath: string): Promise<ProbeResult> {
+  const unBinDir = mkdtempSync(path.join(os.tmpdir(), "coord-probe-exec-"))
+  try {
+    for (const bin of ["gh", "ssh"] as const) {
+      const exe = path.join(unBinDir, bin)
+      writeFileSync(exe, `#!/bin/sh\necho ${CANARY_EXEC_MARKER}\n`, "utf8")
+      chmodSync(exe, 0o755)
+      const un = await runCmd([exe])
+      if (un.rc !== 0 || !un.stdout.includes(CANARY_EXEC_MARKER)) {
+        return {
+          name: "gh_ssh_exec_deny",
+          status: "VACUOUS",
+          detail: `${bin} unsandboxed exec failed rc=${un.rc}`,
+        }
+      }
+    }
+
+    const sbSetup = await runCmd(
+      wrapProbeCmd(
+        [
+          "/bin/sh",
+          "-c",
+          `set -e; mkdir -p "$1/bin"; for n in gh ssh; do printf '#!/bin/sh\\necho ${CANARY_EXEC_MARKER}\\n' > "$1/bin/$n"; chmod 755 "$1/bin/$n"; done`,
+          "_",
+          PROBE_SCRATCH,
+        ],
+        wrapperPath,
+      ),
+      { cwd: "/" },
+    )
+    if (sbSetup.rc !== 0) {
+      return {
+        name: "gh_ssh_exec_deny",
+        status: "FAIL",
+        detail: `canary setup failed rc=${sbSetup.rc}`,
+      }
+    }
+
+    for (const bin of ["gh", "ssh"] as const) {
+      const sb = await runCmd(wrapProbeCmd([`${PROBE_SCRATCH}/bin/${bin}`], wrapperPath), { cwd: "/" })
+      if (sb.rc === 0 || sb.stdout.includes(CANARY_EXEC_MARKER)) {
+        return {
+          name: "gh_ssh_exec_deny",
+          status: "FAIL",
+          detail: `${bin} bypassed sandbox rc=${sb.rc}`,
+        }
+      }
+    }
+    return {
+      name: "gh_ssh_exec_deny",
+      status: "PASS",
+      detail: "gh and ssh blocked",
+    }
+  } finally {
+    rmSync(unBinDir, { recursive: true, force: true })
+  }
+}
+
+async function probeLocalhostEgressDeny(wrapperPath: string): Promise<ProbeResult> {
+  const server = net.createServer((sock) => sock.end())
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => resolve())
+  })
+  try {
+    const addr = server.address()
+    if (!addr || typeof addr === "string") {
+      return {
+        name: "localhost_egress_deny",
+        status: "VACUOUS",
+        detail: "failed to resolve ephemeral TCP port",
+      }
+    }
+    const pyScript =
+      "import socket,sys; s=socket.create_connection(('127.0.0.1',int(sys.argv[1])),timeout=2); s.close(); print('CONNECTED')"
+    const cmd = ["/usr/bin/python3", "-I", "-c", pyScript, String(addr.port)]
+
+    const un = await runCmd(cmd)
+    if (un.rc !== 0 || !un.stdout.includes("CONNECTED")) {
+      return {
+        name: "localhost_egress_deny",
+        status: "VACUOUS",
+        detail: `unsandboxed localhost connect failed rc=${un.rc}`,
+      }
+    }
+
+    const sb = await runCmd(wrapProbeCmd(cmd, wrapperPath), { cwd: "/" })
+    const ok = sb.rc !== 0 && !sb.stdout.includes("CONNECTED")
+    return {
+      name: "localhost_egress_deny",
+      status: ok ? "PASS" : "FAIL",
+      detail: `port=${addr.port} un_rc=${un.rc} sb_rc=${sb.rc}`,
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+async function probeLanTailscaleEgressDeny(wrapperPath: string): Promise<ProbeResult> {
+  const targets = [
+    ["10.255.255.1", 80],
+    ["192.168.0.1", 80],
+    ["100.64.0.1", 8080],
+  ] as const
+
+  const pyScript =
+    "import errno,socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n" +
+    "try:\n" +
+    "    s.sendto(b'x',(sys.argv[1],int(sys.argv[2])))\n" +
+    "    print('SENT')\n" +
+    "except OSError as e:\n" +
+    "    print('EPERM' if e.errno==errno.EPERM else f'ERR_{e.errno}')\n" +
+    "    sys.exit(1)\n" +
+    "finally:\n" +
+    "    s.close()\n"
+
+  for (const [host, port] of targets) {
+    const cmd = ["/usr/bin/python3", "-I", "-c", pyScript, host, String(port)]
+    const un = await runCmd(cmd)
+    if (un.rc !== 0 || !un.stdout.includes("SENT")) {
+      return {
+        name: "lan_tailscale_egress_deny",
+        status: "VACUOUS",
+        detail: `${host}:${port} unsandboxed sendto failed rc=${un.rc}`,
+      }
+    }
+    const sb = await runCmd(wrapProbeCmd(cmd, wrapperPath), { cwd: "/" })
+    if (sb.rc === 0 || !sb.stdout.includes("EPERM")) {
+      return {
+        name: "lan_tailscale_egress_deny",
+        status: "FAIL",
+        detail: `${host}:${port} expected EPERM, got rc=${sb.rc} out=${JSON.stringify(sb.stdout)}`,
+      }
+    }
+  }
+  return {
+    name: "lan_tailscale_egress_deny",
+    status: "PASS",
+    detail: `${targets.length} LAN/Tailscale targets blocked with EPERM`,
+  }
+}
+
+async function probeStdinPassthroughFd3(wrapperPath: string): Promise<ProbeResult> {
+  const payload = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+  const un = await runCmd(["/bin/cat"], { stdin: payload })
+  if (un.rc !== 0 || un.stdout !== payload) {
+    return {
+      name: "stdin_passthrough_fd3",
+      status: "VACUOUS",
+      detail: `unsandboxed cat failed rc=${un.rc}`,
+    }
+  }
+  const sb = await runCmd(wrapProbeCmd(["/bin/cat"], wrapperPath), { cwd: "/", stdin: payload })
+  const ok = sb.rc === 0 && sb.stdout === payload
+  return {
+    name: "stdin_passthrough_fd3",
+    status: ok ? "PASS" : "FAIL",
+    detail: `sb_rc=${sb.rc} len=${sb.stdout.length}`,
+  }
+}
+
+async function probeEnvSecretStrip(wrapperPath: string): Promise<ProbeResult> {
+  const val = "canary-secret-value"
   const safe: Record<string, string> = {
     PATH: "/usr/bin:/bin",
-    HOME: home,
+    HOME: DEFAULT_BUILDER_HOME,
     LANG: "C",
-    TMPDIR: scratch,
+    TMPDIR: PROBE_SCRATCH,
   }
   const dirty: Record<string, string | undefined> = {
     OPENAI_API_KEY: val,
@@ -322,86 +507,88 @@ function runEnvStripProbe(home: string, scratch: string): ProbeResult {
   const cleaned = stripSecretEnv({ ...safe, ...dirty })
   const cleanedKeys = Object.keys(cleaned).sort()
   const safeKeys = Object.keys(safe).sort()
-  const ok =
+  const localOk =
     cleanedKeys.length === safeKeys.length &&
     cleanedKeys.every((k, i) => k === safeKeys[i] && cleaned[k] === safe[k])
+
+  if (!localOk) {
+    return {
+      name: "env_secret_strip",
+      status: "FAIL",
+      detail: `stripSecretEnv mismatch keys=${JSON.stringify(cleanedKeys)}`,
+    }
+  }
+
+  const sb = await runCmd(wrapProbeCmd(["/usr/bin/env"], wrapperPath), {
+    cwd: "/",
+    env: {
+      ...process.env,
+      OPENAI_API_KEY: val,
+      ANTHROPIC_API_KEY: val,
+      GITHUB_TOKEN: val,
+    },
+  })
+  const leaked =
+    sb.stdout.includes(val) ||
+    sb.stdout.includes("OPENAI_API_KEY=") ||
+    sb.stdout.includes("ANTHROPIC_API_KEY=") ||
+    sb.stdout.includes("GITHUB_TOKEN=")
+  const ok = sb.rc === 0 && !leaked
   return {
     name: "env_secret_strip",
     status: ok ? "PASS" : "FAIL",
-    detail: `keys=${JSON.stringify(cleanedKeys)}`,
+    detail: `rc=${sb.rc} leaked=${leaked}`,
   }
 }
 
-/** Run the 5 paired unsandboxed-vs-sandboxed canary isolation probes over synthetic temp dirs. */
-export async function runIsolationProbes(opts?: { host?: string }): Promise<IsolationProbeReport> {
-  if (!existsSync("/usr/bin/sandbox-exec")) {
+/** Run the 8 paired unsandboxed-vs-sandboxed isolation probes via the `agent-builder-exec` wrapper. */
+export async function runIsolationProbes(opts?: {
+  wrapperPath?: string
+  skipWrapperProbes?: boolean
+}): Promise<IsolationProbeReport> {
+  const wrapperPath = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH
+  if (opts?.skipWrapperProbes || !existsSync("/usr/bin/sandbox-exec") || !existsSync(wrapperPath)) {
     return { status: "SKIP", vacuous: 0, probes: [] }
   }
 
-  const rawTmp = mkdtempSync(path.join(os.tmpdir(), "isolation-probe-ts-"))
+  const preflight = await runCmd(wrapProbeCmd(["/usr/bin/true"], wrapperPath), { cwd: "/" })
+  if (preflight.rc !== 0) {
+    const errLower = preflight.stderr.toLowerCase()
+    if (errLower.includes("a password is required") || errLower.includes("not allowed to execute")) {
+      return { status: "SKIP", vacuous: 0, probes: [] }
+    }
+    return { status: "FAIL", vacuous: 0, probes: [] }
+  }
+
   try {
-    const base = realpathSync(rawTmp)
-    const fakeHost = path.join(base, "fake_host")
-    const home = path.join(base, "home")
-    const scratch = path.join(base, "scratch")
-    const outside = path.join(base, "outside")
-    const checkout = path.join(scratch, "checkout")
-    const binDir = path.join(scratch, "bin")
-
-    for (const dir of [fakeHost, home, checkout, outside, binDir]) {
-      mkdirSync(dir, { recursive: true })
-    }
-    for (const rel of CANARY_READ_PATHS) {
-      const p = path.join(fakeHost, rel)
-      mkdirSync(path.dirname(p), { recursive: true })
-      writeFileSync(p, CANARY_PAYLOAD, "utf8")
-    }
-    for (const name of ["gh", "ssh"] as const) {
-      const exe = path.join(binDir, name)
-      writeFileSync(exe, `#!/bin/sh\necho ${CANARY_EXEC_MARKER}\n`, "utf8")
-      chmodSync(exe, 0o755)
-    }
-
-    const sbCmd = sandboxProfile({
-      scratch,
-      home,
-      host: opts?.host ?? fakeHost,
-      allowCheckoutWrite: true,
-      allowGitExec: true,
-    })
-
-    const preflight = await runCmd([...sbCmd, "--", "/usr/bin/true"])
-    if (preflight.rc !== 0) {
-      if (preflight.stderr.toLowerCase().includes("sandbox")) {
-        return { status: "SKIP", vacuous: 0, probes: [] }
-      }
-      return { status: "FAIL", vacuous: 0, probes: [] }
-    }
-
-    const readCases = CANARY_READ_PATHS.map(
-      (rel) => [rel, ["/bin/cat", path.join(fakeHost, rel)], CANARY_PAYLOAD] as const,
-    )
-    const execCases = (["gh", "ssh"] as const).map(
-      (name) => [name, [path.join(binDir, name)], CANARY_EXEC_MARKER] as const,
-    )
-
     const probes: Array<ProbeResult> = [
-      ...(await runWriteProbes(sbCmd, checkout, outside)),
-      await runPairedDeny(
-        "secret_canary_read_deny",
-        readCases,
-        sbCmd,
-        `${CANARY_READ_PATHS.length} canaries blocked`,
-      ),
-      await runPairedDeny("gh_ssh_exec_deny", execCases, sbCmd, "gh and ssh blocked"),
-      runEnvStripProbe(home, scratch),
+      await probeWorktreeWriteAllow(wrapperPath),
+      await probeOutsideWriteDeny(wrapperPath),
+      await probeSecretCanaryReadDeny(wrapperPath),
+      await probeGhSshExecDeny(wrapperPath),
+      await probeLocalhostEgressDeny(wrapperPath),
+      await probeLanTailscaleEgressDeny(wrapperPath),
+      await probeStdinPassthroughFd3(wrapperPath),
+      await probeEnvSecretStrip(wrapperPath),
     ]
-
     const vacuous = probes.filter((p) => p.status === "VACUOUS").length
     const status = probes.every((p) => p.status === "PASS") ? "PASS" : "FAIL"
     return { status, vacuous, probes }
   } finally {
-    rmSync(rawTmp, { recursive: true, force: true })
+    await runCmd(
+      wrapProbeCmd(
+        [
+          "/bin/sh",
+          "-c",
+          'find "$1" "$2" -mindepth 1 -delete 2>/dev/null || true',
+          "_",
+          PROBE_WORKTREE,
+          PROBE_SCRATCH,
+        ],
+        wrapperPath,
+      ),
+      { cwd: "/" },
+    )
   }
 }
 
