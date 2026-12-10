@@ -123,7 +123,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       const pNow = optNum(p.vals["--now"], "--now")
       if (pNow.err) return { code: 1, stderr: `coord tick: ${pNow.err}` }
       try {
-        const res = yield* Effect.promise(() => runTick({ dryRun, journalDir: p.vals["--journal"], nowMs: pNow.val, repo: p.vals["--repo"] }))
+        const res = yield* Effect.promise(() => runTick({ dryRun, journalDir: p.vals["--journal"], stateDir: p.vals["--state-dir"], repoRoot: resolveRepoRoot(), nowMs: pNow.val, repo: p.vals["--repo"] }))
         return { code: res.ok ? 0 : 1, stdout: json ? JSON.stringify(res, null, 2) : `tick [${dryRun ? "DRY-RUN" : "LIVE"}] headroom=${res.headroomOk} expired=${res.expired} admitted=${res.admitted.length} completed=${res.completed.length} decisions=${res.decisionsOpened.length}` }
       } catch (err) { return { code: 1, stderr: `coord tick: ${errStr(err)}` } }
     }

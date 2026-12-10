@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
@@ -9,7 +9,8 @@ import {
 } from "../src/state"
 import {
   ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun,
-  discoverRepoSkills, installCoordinator, renderLaunchdPlist, runTick, V2_TICK_LABEL,
+  defaultLaunchBuilder, discoverRepoSkills, installCoordinator, loadTicketRepos,
+  renderLaunchdPlist, runTick, V2_TICK_LABEL,
 } from "../src/loop"
 
 const temps: string[] = []
@@ -262,5 +263,60 @@ describe("installCoordinator and renderLaunchdPlist", () => {
     const badVerify = await installCoordinator({ checkout, home, verifyOnly: true })
     expect(badVerify.ok).toBe(false)
     expect(badVerify.issues?.some((i) => i.includes("binary_sha256 mismatch"))).toBe(true)
+  })
+})
+
+describe("live multi-repo discovery, v1 rows, and async 2-tick flow", () => {
+  test("v1 epoch-second rows with actor null and merged event fold cleanly", () => {
+    const parsed = parseJournalLines([JSON.stringify({ v: 1, ts: 1796900368.592, event: "merged", actor: null, repo: "o/r", ticket: 9, pr: 12 })])
+    expect(parsed.unknown).toHaveLength(0); expect(parsed.events).toHaveLength(1); expect(parsed.events[0]?.actor).toBeNull()
+    const st = foldState(parsed.events)
+    expect(st.merged.has("o/r#9")).toBe(true); expect(st.merged.has("o/r#12")).toBe(true)
+  })
+
+  test("loadTicketRepos and Stage 2 skip maxBuilders:0 and always pass -R <repo>", async () => {
+    const repoRoot = makeTmp("coord-multi-"), jDir = makeTmp("coord-multi-j-"), ghCalls: string[][] = []
+    mkdirSync(path.join(repoRoot, "coordinator", "config"), { recursive: true })
+    writeFileSync(path.join(repoRoot, "coordinator", "config", "tickets.json"), JSON.stringify({ maxLiveThreads: 3, repos: { "o/web": { checkout: "~/Code/web" }, "o/ios": { maxBuilders: 0 }, "o/api": {} } }))
+    expect(loadTicketRepos(repoRoot).repos.map((r) => r.repo)).toEqual(["o/web", "o/api"])
+    expect(loadTicketRepos(repoRoot, "o/ios").repos[0]?.maxBuilders).toBe(0)
+    const res = await runTick({
+      dryRun: true, journalDir: jDir, repoRoot, maxLoad: 10_000,
+      gh: async (a) => { ghCalls.push([...a]); return { code: 0, stdout: JSON.stringify(a.includes("o/web") ? [{ number: 1, title: "A", body: "B", labels: ["stage:todo"] }, { number: 2, title: "S", body: "B", labels: ["stage:started"] }] : []), stderr: "" } },
+    })
+    expect(ghCalls.every((a) => a[0] === "issue" && a[1] === "list" && a.includes("-R"))).toBe(true)
+    expect(ghCalls.some((a) => a.includes("o/ios"))).toBe(false)
+    expect(res.admitted).toEqual(["o/web#1"])
+  })
+
+  test("async 2-tick flow: Tick A enqueues blind gate; Tick B merges PR on PASS", async () => {
+    const jDir = makeTmp("coord-2t-j-"), sDir = makeTmp("coord-2t-s-"), repoRoot = makeTmp("coord-2t-r-"), ghA: string[][] = [], ghB: string[][] = []
+    await appendEvents(jDir, [
+      { v: 2, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/r", ticket: 5, pr: 42, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r#5:1", kind: "build" },
+      { v: 2, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/r", ticket: 5, pr: 42, head: HEAD_A, runner: "claude", model: "opus", thread: "t-b", attempt: "build:o/r#5:1", kind: "build", data: { outcome: "finished", branch: "coord/t-5", base: "main", checkout: "/tmp/co", runner: "claude", model: "opus" } },
+    ])
+    const rA = await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_100_000, maxLoad: 10_000, issues: [], gh: async (a) => { ghA.push([...a]); return { code: 0, stdout: "[]", stderr: "" } }, extractDiff: async () => ({ diff: "+ok\n" }), runHostCheck: async () => ({ command: "bun test", exitCode: 0, output: "pass" }) })
+    expect(rA.emitted.some((e) => e.event === "run_started" && e.kind === "gate" && e.runner === "codex")).toBe(true)
+    const inboxFiles = readdirSync(path.join(sDir, "acp-inbox"))
+    expect(inboxFiles).toHaveLength(1)
+    const gateJob = JSON.parse(readFileSync(path.join(sDir, "acp-inbox", inboxFiles[0]!), "utf8")) as Record<string, unknown>
+    expect(gateJob.kind).toBe("gate"); expect(gateJob.runner).toBe("codex"); expect(String(gateJob.brief)).toContain("+ok")
+
+    await appendEvents(jDir, [{ v: 2, ts: 1_700_000_110_000, event: "gate_verdict", actor: "acp-supervisor", repo: "o/r", ticket: 5, pr: 42, head: HEAD_A, runner: "codex", model: "gpt-6.2-sol", thread: "t-g", attempt: "gate:o/r#5:aaaaaaa", kind: "gate", data: { verdict: "PASS", reviewerModel: "gpt-6.2-sol", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nVERDICT: PASS` } }])
+    const rB = await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_120_000, maxLoad: 10_000, issues: [], gh: async (a) => { ghB.push([...a]); return { code: 0, stdout: "", stderr: "" } } })
+    expect(rB.completed).toEqual(["o/r#5"])
+    expect(ghB).toContainEqual(["pr", "merge", "42", "-R", "o/r", "--squash", "--match-head-commit", HEAD_A])
+    expect(ghB).toContainEqual(["issue", "close", "5", "-R", "o/r", "--comment", `Merged ${HEAD_A}`])
+    expect(rB.emitted.map((e) => e.event)).toEqual(expect.arrayContaining(["pr_merged", "lease_released"]))
+  })
+
+  test("defaultLaunchBuilder enqueues inbox job without prepareAcpWorktree", async () => {
+    const sDir = makeTmp("coord-dlb-"), repoRoot = resolveRepoRoot()
+    const out = await defaultLaunchBuilder({ repo: "o/r", ticket: 7, runner: "claude", prompt: "Do 7", attempt: "build:o/r#7:1", kind: "build", checkout: "/tmp/no-git-needed", stateDir: sDir, repoRoot })
+    expect(out.ok).toBe(true)
+    const files = readdirSync(path.join(sDir, "acp-inbox"))
+    expect(files).toHaveLength(1)
+    const job = JSON.parse(readFileSync(path.join(sDir, "acp-inbox", files[0]!), "utf8")) as Record<string, unknown>
+    expect(job.type).toBe("start"); expect(job.branch).toBe("coord/t-7"); expect(job.checkout).toBe("/tmp/no-git-needed"); expect(job.modelSelection).toEqual({ model: "opus" })
   })
 })
