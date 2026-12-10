@@ -159,7 +159,7 @@ async function waitFor<T>(fn: () => T | null | undefined | false, timeoutMs = 40
 }
 
 describe("acp.ts registry, config resolution, isolation & launch command", () => {
-  test("loads coordinator/config/acp_runners.json with all 4 ACP runners enabled and expands ~ paths", () => {
+  test("loads coordinator/config/acp_runners.json with claude, codex, and cursor enabled (antigravity disabled) and expands ~ paths", () => {
     const cfgPath = resolveAcpConfigPath()
     expect(cfgPath.endsWith(path.join("coordinator", "config", "acp_runners.json"))).toBe(true)
     expect(existsSync(cfgPath)).toBe(true)
@@ -172,7 +172,7 @@ describe("acp.ts registry, config resolution, isolation & launch command", () =>
     expect(reg.codex?.enabled).toBe(true)
     expect(reg.codex?.note).toBeUndefined()
     expect(reg.codex?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
-    expect(reg.antigravity?.enabled).toBe(true)
+    expect(reg.antigravity?.enabled).toBe(false)
     expect(reg.antigravity?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])
     expect(reg.cursor?.enabled).toBe(true)
     expect(reg.cursor?.manifest?.delivers).toEqual(["build", "fix", "gate", "review"])

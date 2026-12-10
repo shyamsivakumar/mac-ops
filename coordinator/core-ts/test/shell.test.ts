@@ -675,4 +675,50 @@ describe("status_line, decision_queue, and coord learn CLI", () => {
     expect(payload.precisionGatePassed).toBe(true)
     expect(payload.requiredFnCount).toBe(0)
   })
+
+  test("coord auth status/setup/login --dry-run exposes interactive harness auth flows", async () => {
+    const statusOut = await Effect.runPromise(runCli(["auth", "status", "--json"]))
+    expect(statusOut.code).toBe(0)
+    const statusPayload = JSON.parse(statusOut.stdout ?? "") as {
+      hostReady: boolean
+      pfAnchorInstalled: boolean
+      providers: Array<{ name: string; enabled: boolean; loginCommand: string | null }>
+    }
+    expect(typeof statusPayload.hostReady).toBe("boolean")
+    expect(typeof statusPayload.pfAnchorInstalled).toBe("boolean")
+    const byName = Object.fromEntries(statusPayload.providers.map((p) => [p.name, p]))
+    expect(byName.claude?.enabled).toBe(true)
+    expect(byName.claude?.loginCommand).toBe("coord auth claude")
+    expect(byName.codex?.enabled).toBe(true)
+    expect(byName.codex?.loginCommand).toBe("coord auth codex")
+    expect(byName.cursor?.enabled).toBe(true)
+    expect(byName.cursor?.loginCommand).toBe("coord auth cursor")
+    expect(byName.antigravity?.enabled).toBe(false)
+
+    const setupOut = await Effect.runPromise(runCli(["auth", "setup", "--dry-run", "--json"]))
+    expect(setupOut.code).toBe(0)
+    const setupPayload = JSON.parse(setupOut.stdout ?? "") as { dryRun: boolean; commands: Array<Array<string>> }
+    expect(setupPayload.dryRun).toBe(true)
+    expect(setupPayload.commands).toHaveLength(2)
+    expect(setupPayload.commands[0]?.[0]).toBe("sudo")
+    expect(setupPayload.commands[0]?.[1]).toContain("host-isolation-setup.sh")
+    expect(setupPayload.commands[1]?.[1]).toContain("install-agent-builder-pf.sh")
+
+    for (const [provider, binSuffix] of [
+      ["claude", "/.local/bin/claude"],
+      ["codex", "/.local/bin/codex"],
+      ["cursor", "/.local/bin/cursor-agent"]
+    ] as const) {
+      const dry = await Effect.runPromise(runCli(["auth", provider, "--dry-run", "--json"]))
+      expect(dry.code).toBe(0)
+      const parsed = JSON.parse(dry.stdout ?? "") as { dryRun: boolean; provider: string; command: Array<string> }
+      expect(parsed.dryRun).toBe(true)
+      expect(parsed.provider).toBe(provider)
+      expect(parsed.command.slice(0, 3)).toEqual(["sudo", "-iu", "agent-builder"])
+      expect(parsed.command[3]).toContain(binSuffix)
+    }
+
+    const badOut = await Effect.runPromise(runCli(["auth", "unknown-provider"]))
+    expect(badOut.code).toBe(1)
+  })
 })
