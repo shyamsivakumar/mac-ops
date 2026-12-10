@@ -9,9 +9,10 @@ import {
   releaseLease, renewLease, resolveRepoRoot, sha256Hex, splitLines, stepEvent, toMs, verifyWarmWorktreeInvariant,
 } from "../src/state"
 import {
-  ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun,
+  ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun, decideTick,
   defaultLaunchBuilder, discoverRepoSkills, ensureCachedNodeModules, installCoordinator, loadTicketRepos,
-  prewarmHostCheck, renderLaunchdPlist, runCachedHostCheck, runTick, V2_TICK_LABEL, withWarmCheckWorktree,
+  prewarmHostCheck, renderLaunchdPlist, replayJournalWindow, runCachedHostCheck, runTick, runWatchdog,
+  touchesKernelPath, V2_TICK_LABEL, WATCHDOG_LABEL, withWarmCheckWorktree,
 } from "../src/loop"
 
 const temps: string[] = []
@@ -784,6 +785,251 @@ describe("WatchPaths, warm check worktrees, cached node_modules, receipt cache, 
 
     expect(maxIssueListConcurrency).toBe(3)
     expect(prOverlappedCheck).toBe(true)
+  })
+})
+
+describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kernel guard, and 7d replay", () => {
+  test("10,000-tick all-fail property test: <= 3 admissions/ticket, 15m/1h/4h backoff, 1 decision_opened, bounded journal", async () => {
+    const t0 = 1_700_000_000_000
+    const issues = [{ repo: "o/r", number: 7, title: "Flaky", body: "Fail", labels: ["stage:todo"] }]
+    let state = foldState([], t0)
+    const journal: CoordEvent[] = []
+    const admitTimes: number[] = []
+    const failTimes: number[] = []
+    let decisionCount = 0
+
+    for (let tick = 0; tick < 10_000; tick += 1) {
+      const nowMs = t0 + tick * 60_000
+      const actions = decideTick(state, { nowMs, headroomOk: true, issues }, { maxConcurrent: 2 })
+      for (const a of actions) {
+        if (a.kind === "admit_build") {
+          admitTimes.push(nowMs)
+          const acq = acquireLease(state, a.target, "tick", 900_000, nowMs, { repo: "o/r", ticket: 7 })
+          if (!acq.ok) throw new Error("expected acquireLease ok")
+          const rs: CoordEvent = { v: 2, ts: nowMs, event: "run_started", actor: "tick", repo: "o/r", ticket: 7, runner: a.runner ?? "claude", attempt: `b:${tick}`, kind: "build" }
+          const re: CoordEvent = { v: 2, ts: nowMs + 1000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 7, runner: a.runner ?? "claude", attempt: `b:${tick}`, kind: "build", data: { outcome: "failed", reason: "tests_failed" } }
+          failTimes.push(nowMs + 1000)
+          journal.push(acq.event, rs, re)
+          state = foldFrom(state, [acq.event, rs, re], nowMs + 1000)
+        } else if (a.kind === "open_decision") {
+          decisionCount += 1
+          const dec: CoordEvent = { v: 2, ts: nowMs, event: "decision_opened", actor: "tick", repo: "o/r", ticket: 7, kind: "needs_you", data: { id: a.target, reason: a.detail ?? "max_attempts_reached" } }
+          journal.push(dec)
+          state = foldFrom(state, [dec], nowMs)
+        }
+      }
+    }
+
+    expect(admitTimes).toHaveLength(3)
+    expect(admitTimes[1]! - failTimes[0]!).toBeGreaterThanOrEqual(900_000)
+    expect(admitTimes[1]! - failTimes[0]!).toBeLessThan(960_000)
+    expect(admitTimes[2]! - failTimes[1]!).toBeGreaterThanOrEqual(3_600_000)
+    expect(admitTimes[2]! - failTimes[1]!).toBeLessThan(3_660_000)
+    expect(decisionCount).toBe(1)
+    expect(journal.length).toBeLessThanOrEqual(12)
+
+    // Also verify 4h backoff step when maxAttempts is raised to 4, and bounded journal via runTick
+    const s3 = foldState([
+      { v: 2, ts: t0, event: "run_ended", actor: "acp", repo: "o/r", ticket: 8, runner: "claude", kind: "build", data: { outcome: "failed" } },
+      { v: 2, ts: t0 + 1_000_000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 8, runner: "claude", kind: "build", data: { outcome: "failed" } },
+      { v: 2, ts: t0 + 5_000_000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 8, runner: "claude", kind: "build", data: { outcome: "failed" } },
+    ], t0 + 5_000_000)
+    const iss8 = [{ repo: "o/r", number: 8, title: "Four", body: "B", labels: ["stage:todo"] }]
+    expect(decideTick(s3, { nowMs: t0 + 5_000_000 + 14_399_999, headroomOk: true, issues: iss8 }, { maxAttempts: 4 })).toEqual([])
+    expect(decideTick(s3, { nowMs: t0 + 5_000_000 + 14_400_000, headroomOk: true, issues: iss8 }, { maxAttempts: 4 }).some((a) => a.kind === "admit_build")).toBe(true)
+
+    const jDir = makeTmp("coord-10k-j-"), sDir = makeTmp("coord-10k-s-"), repoRoot = makeTmp("coord-10k-r-")
+    const decPath = path.join(makeTmp("coord-10k-d-"), "decisions.json")
+    await appendEvents(jDir, [
+      { v: 2, ts: t0, event: "run_ended", actor: "acp", repo: "o/r", ticket: 9, runner: "claude", kind: "build", data: { outcome: "failed" } },
+      { v: 2, ts: t0 + 1000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 9, runner: "claude", kind: "build", data: { outcome: "failed" } },
+      { v: 2, ts: t0 + 2000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 9, runner: "claude", kind: "build", data: { outcome: "failed" } },
+    ])
+    const iss9 = [{ repo: "o/r", number: 9, title: "Maxed", body: "B", labels: ["stage:todo"] }]
+    const rFirst = await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, decisionsPath: decPath, nowMs: t0 + 3000, maxLoad: 10_000, issues: iss9 })
+    expect(rFirst.decisionsOpened).toEqual(["o/r#9"])
+    expect(rFirst.admitted).toEqual([])
+    const lenAfterOpen = (await readJournal(jDir)).events.length
+    const rSecond = await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, decisionsPath: decPath, nowMs: t0 + 90_000, maxLoad: 10_000, issues: iss9 })
+    expect(rSecond.emitted).toEqual([])
+    expect((await readJournal(jDir)).events.length).toBe(lenAfterOpen)
+  })
+
+  test("slot fairness property test: self-originated capped at 1 while external wait", () => {
+    const t0 = 1_700_000_000_000
+    const sEmpty = foldState([], t0)
+    const self1 = { repo: "o/r", number: 1, title: "[self-heal] Fix A", body: "A", labels: ["stage:todo", "self-originated"] }
+    const self2 = { repo: "o/r", number: 2, title: "[self-heal] Fix B", body: "B", labels: ["stage:todo"] }
+    const ext1 = { repo: "o/r", number: 3, title: "User feature 1", body: "C", labels: ["stage:todo"] }
+    const ext2 = { repo: "o/r", number: 4, title: "User feature 2", body: "D", labels: ["stage:todo"] }
+
+    // 1 self-originated gets slot 1; self2 is skipped while ext1 & ext2 wait; ext1 & ext2 get slots 2 & 3
+    const a1 = decideTick(sEmpty, { nowMs: t0, headroomOk: true, issues: [self1, self2, ext1, ext2] }, { maxConcurrent: 3 })
+    expect(a1.filter((a) => a.kind === "admit_build").map((a) => a.target)).toEqual(["o/r#1", "o/r#3", "o/r#4"])
+
+    // When 1 self-originated lease is already active, another self-originated is skipped while ext1 waits
+    const sActiveSelf = foldState([
+      { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 1, data: { target: "o/r#1", owner: "tick", acquiredAt: t0, expiresAt: t0 + 60_000, reason: "self-originated" } },
+    ], t0 + 1000)
+    const a2 = decideTick(sActiveSelf, { nowMs: t0 + 1000, headroomOk: true, issues: [self2, ext1] }, { maxConcurrent: 3 })
+    expect(a2.filter((a) => a.kind === "admit_build").map((a) => a.target)).toEqual(["o/r#3"])
+
+    // When NO external ticket is waiting, self-originated tickets can fill remaining slots
+    const a3 = decideTick(sEmpty, { nowMs: t0, headroomOk: true, issues: [self1, self2] }, { maxConcurrent: 2 })
+    expect(a3.filter((a) => a.kind === "admit_build").map((a) => a.target)).toEqual(["o/r#1", "o/r#2"])
+  })
+
+  test("vendor circuit breaker and invariant halt in decideTick", () => {
+    const t0 = 1_700_000_000_000
+    const issues = [{ repo: "o/r", number: 1, title: "Task", body: "B", labels: ["stage:todo"] }]
+    const authFail = (ts: number, ticket: number, runner: string, model: string): CoordEvent => ({
+      v: 2, ts, event: "run_ended", actor: "acp", repo: "o/r", ticket, runner, model, kind: "build", data: { outcome: "failed", reason: "OAuth rate limit 429" },
+    })
+
+    // 3 anthropic failures within 30m -> skips claude and admits via codex
+    const sAnthropicTripped = foldState([
+      authFail(t0, 10, "claude", "claude-opus"),
+      authFail(t0 + 1000, 11, "claude", "claude-opus"),
+      authFail(t0 + 2000, 12, "claude", "claude-opus"),
+    ], t0 + 3000)
+    const pickCodex = decideTick(sAnthropicTripped, { nowMs: t0 + 3000, headroomOk: true, issues })
+    expect(pickCodex.find((a) => a.kind === "admit_build")?.runner).toBe("codex")
+
+    // Both anthropic and openai tripped -> opens 1 deduplicated vendor_circuit_open decision
+    const sBothTripped = foldFrom(sAnthropicTripped, [
+      authFail(t0 + 4000, 13, "codex", "gpt-6.2-sol"),
+      authFail(t0 + 5000, 14, "codex", "gpt-6.2-sol"),
+      authFail(t0 + 6000, 15, "codex", "gpt-6.2-sol"),
+    ], t0 + 7000)
+    const bothOut = decideTick(sBothTripped, { nowMs: t0 + 7000, headroomOk: true, issues })
+    expect(bothOut).toEqual([{ kind: "open_decision", target: "vendor_circuit_open", detail: "vendor_circuit_open" }])
+
+    // Invariant violation halts and admits nothing
+    const badState = foldState([
+      { v: 2, ts: t0, event: "lease_acquired", actor: "tick", repo: "o/r", ticket: 99, data: { target: "o/r#99", owner: "tick", acquiredAt: t0, expiresAt: t0 + 950_000 } },
+    ], t0)
+    const halted = decideTick(badState, { nowMs: t0, headroomOk: true, issues })
+    expect(halted.some((a) => a.kind === "halt_invariant")).toBe(true)
+    expect(halted.some((a) => a.kind === "admit_build")).toBe(false)
+    expect(halted.filter((a) => a.kind === "open_decision")).toHaveLength(1)
+  })
+
+  test("watchdog rollback test: broken release N with no tick_ended after 10m rolls current back to previous", async () => {
+    const checkout = makeTmp("wd-co-"), home = makeTmp("wd-home-"), jDir = path.join(home, ".local", "state", "coordinator", "journal")
+    mkdirSync(path.join(checkout, "coordinator", "core-ts", "dist"), { recursive: true })
+    const binPath = path.join(checkout, "coordinator", "core-ts", "dist", "coord")
+
+    const wdPlist = renderLaunchdPlist(WATCHDOG_LABEL, home)
+    expect(wdPlist).toContain(WATCHDOG_LABEL)
+    expect(wdPlist).toContain(path.join(home, ".local", "lib", "coordinator", "previous", "coord"))
+    expect(wdPlist).toContain("<string>watchdog</string>")
+    expect(wdPlist).toContain("<integer>300</integer>")
+
+    const binV1 = "coord-binary-v1-good"
+    writeFileSync(binPath, binV1)
+    const inst1 = await installCoordinator({ checkout, home, now: 1_700_000_000, reloadLaunchd: false })
+    expect(inst1.ok).toBe(true)
+
+    const binV2 = "coord-binary-v2-broken"
+    writeFileSync(binPath, binV2)
+    const inst2 = await installCoordinator({ checkout, home, now: 1_700_000_100, reloadLaunchd: false })
+    expect(inst2.ok).toBe(true)
+
+    const libDir = path.join(home, ".local", "lib", "coordinator")
+    expect(readlinkSync(path.join(libDir, "previous"))).toBe(`releases/${inst1.releaseTag}`)
+    expect(readlinkSync(path.join(libDir, "current"))).toBe(`releases/${inst2.releaseTag}`)
+
+    // Within 10m grace period -> no rollback
+    const grace = await runWatchdog({ home, journalDir: jDir, nowMs: 1_700_000_100 * 1000 + 300_000, reloadLaunchd: false })
+    expect(grace.action).toBe("grace_period")
+
+    // After 10m with no tick_ended >= installed_at -> rolls current back to previous
+    const rb = await runWatchdog({ home, journalDir: jDir, nowMs: 1_700_000_100 * 1000 + 600_001, reloadLaunchd: false })
+    expect(rb.ok).toBe(true)
+    expect(rb.action).toBe("rolled_back")
+    expect(rb.rolledBackFrom).toBe(inst2.releaseTag)
+    expect(rb.rolledBackTo).toBe(inst1.releaseTag)
+    expect(readlinkSync(path.join(libDir, "current"))).toBe(`releases/${inst1.releaseTag}`)
+
+    const rec = JSON.parse(readFileSync(inst2.receiptPath, "utf8")) as Record<string, unknown>
+    expect(rec.rolled_back_from).toBe(inst2.releaseTag)
+    expect(rec.binary_sha256).toBe(sha256Hex(binV1))
+    const jr = await readJournal(jDir)
+    expect(jr.events.some((e) => e.event === "watchdog_rollback")).toBe(true)
+
+    // With a tick_ended >= installed_at -> healthy
+    await appendEvents(jDir, [{ v: 2, ts: 1_700_000_200 * 1000, event: "tick_ended", actor: "tick" }])
+    const healthy = await runWatchdog({ home, journalDir: jDir, nowMs: 1_700_000_200 * 1000 + 700_000, reloadLaunchd: false })
+    expect(healthy.action).toBe("healthy")
+  })
+
+  test("kernel-path guard and quote grounding: mac-ops diff touching finding_rules.json or state.ts opens decision_opened", async () => {
+    expect(touchesKernelPath("diff --git a/scripts/finding_rules.json b/scripts/finding_rules.json\n+rule\n")).toBe("scripts/finding_rules.json")
+    expect(touchesKernelPath("diff --git a/coordinator/core-ts/src/state.ts b/coordinator/core-ts/src/state.ts\n+x\n")).toBe("coordinator/core-ts/src/state.ts")
+    expect(touchesKernelPath("diff --git a/coordinator/core-ts/src/loop.ts b/coordinator/core-ts/src/loop.ts\n@@ -10,2 +10,2 @@ export async function runWatchdog()\n+x\n")).toBe("coordinator/core-ts/src/loop.ts")
+    expect(touchesKernelPath("diff --git a/coordinator/core-ts/src/loop.ts b/coordinator/core-ts/src/loop.ts\n@@ -10,2 +10,2 @@ function helper()\n+const a = 1\n")).toBeNull()
+
+    for (const kernelFile of ["scripts/finding_rules.json", "coordinator/core-ts/src/state.ts"]) {
+      const jDir = makeTmp("kern-j-"), sDir = makeTmp("kern-s-"), repoRoot = makeTmp("kern-r-"), decPath = path.join(makeTmp("kern-d-"), "decisions.json")
+      let merged = 0
+      const run: CompletedRun = { repo: "shyamsivakumar/mac-ops", ticket: 50, pr: 50, head: HEAD_A, worktree: "/tmp/wt-50", runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "Kernel change" }
+      const res = await runTick({
+        journalDir: jDir, stateDir: sDir, repoRoot, decisionsPath: decPath, nowMs: 1_700_000_050_000, maxLoad: 10_000, issues: [], completedRuns: [run],
+        extractDiff: async () => ({ diff: `diff --git a/${kernelFile} b/${kernelFile}\n--- a/${kernelFile}\n+++ b/${kernelFile}\n@@ -1,1 +1,2 @@\n+added\n` }),
+        runHostCheck: async () => ({ command: "coord check", exitCode: 0, output: "PASS" }),
+        runGateReviewer: async () => ({ reviewerModel: "gpt-6.2-sol", thread: "t-g", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nVERDICT: PASS` }),
+        applyBundleAndMerge: async () => { merged += 1; return { ok: true } },
+      })
+      expect(merged).toBe(0)
+      expect(res.completed).toEqual([])
+      expect(res.decisionsOpened).toEqual(["shyamsivakumar/mac-ops#50"])
+      const jr = await readJournal(jDir)
+      expect(jr.events.some((e) => e.event === "decision_opened" && e.data?.reason === "kernel_path_touch")).toBe(true)
+    }
+
+    // Ungrounded quote in gate reply fails verifyGateQuoteGrounding -> treated as FAIL (fix round, never PASS)
+    const jUng = makeTmp("ung-j-"), sUng = makeTmp("ung-s-"), rUng = makeTmp("ung-r-")
+    const launchKinds: string[] = []
+    const runUng: CompletedRun = { repo: "o/r", ticket: 51, pr: 51, head: HEAD_B, worktree: "/tmp/wt-51", runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "Ok" }
+    const resUng = await runTick({
+      journalDir: jUng, stateDir: sUng, repoRoot: rUng, nowMs: 1_700_000_060_000, maxLoad: 10_000, issues: [], completedRuns: [runUng],
+      extractDiff: async () => ({ diff: "+const realLine = 1\n" }),
+      runHostCheck: async () => ({ command: "bun test", exitCode: 0, output: "1 pass" }),
+      runGateReviewer: async () => ({ reviewerModel: "gpt-6.2-sol", thread: "t-g", reply: `\`\`\`json\n{"verdict":"PASS","findings":[{"severity":"minor","path":"a.ts","line":1,"text":"see \`fabricated quote not in diff\`"}]}\n\`\`\`\nCHECK: PASS ${HEAD_B}\nVERDICT: PASS` }),
+      launchRunner: async (r) => { launchKinds.push(r.kind); return { ok: true } },
+    })
+    expect(resUng.completed).toEqual([])
+    expect(launchKinds).toEqual(["fix"])
+    expect(existsSync(path.join(sUng, "gate-prompts", `${sha256Hex(`o/r#51@${HEAD_B}`).slice(0, 16)}.txt`))).toBe(true)
+  })
+
+  test("7-day replay test: HEAD replays with 0 diffs; changing retry cap 3 -> 2 yields diffCount > 0", async () => {
+    const jDir = makeTmp("rep-j-"), sDir = makeTmp("rep-s-"), repoRoot = makeTmp("rep-r-")
+    const t0 = 1_700_000_000_000
+    const issues = [{ repo: "o/r", number: 60, title: "Replay target", body: "B", labels: ["stage:todo"] }]
+
+    // Tick 1: admit attempt 1 -> fails
+    await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: t0, maxLoad: 10_000, issues, launchRunner: async () => ({ ok: true }) })
+    await appendEvents(jDir, [{ v: 2, ts: t0 + 1000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 60, runner: "claude", kind: "build", data: { outcome: "failed" } }])
+
+    // Tick 2 (+20m): admit attempt 2 -> fails
+    await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: t0 + 1_200_000, maxLoad: 10_000, issues, launchRunner: async () => ({ ok: true }) })
+    await appendEvents(jDir, [{ v: 2, ts: t0 + 1_201_000, event: "run_ended", actor: "acp", repo: "o/r", ticket: 60, runner: "claude", kind: "build", data: { outcome: "failed" } }])
+
+    // Tick 3 (+2h): admit attempt 3 (retry cap = 3)
+    await runTick({ journalDir: jDir, stateDir: sDir, repoRoot, nowMs: t0 + 7_200_000, maxLoad: 10_000, issues, launchRunner: async () => ({ ok: true }) })
+
+    const jr = await readJournal(jDir)
+    const nowReplay = t0 + 8_000_000
+    const headReplay = replayJournalWindow(jr.events, { days: 7, nowMs: nowReplay })
+    expect(headReplay.ok).toBe(true)
+    expect(headReplay.totalTicks).toBe(3)
+    expect(headReplay.identicalTicks).toBe(3)
+    expect(headReplay.diffCount).toBe(0)
+
+    const cap2Replay = replayJournalWindow(jr.events, { days: 7, nowMs: nowReplay, maxAttempts: 2 })
+    expect(cap2Replay.ok).toBe(false)
+    expect(cap2Replay.diffCount).toBeGreaterThan(0)
   })
 })
 
