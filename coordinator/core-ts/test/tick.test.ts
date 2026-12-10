@@ -440,6 +440,29 @@ describe("tick.ts live safety guards", () => {
     expect((placedEv?.data as any)?.runner).toBe("m4")
     expect((launchedEv?.data as any)?.runner).toBe("acp")
     expect((launchedEv?.data as any)?.host).toBe("m4")
+
+    // Healthy m1 placement (e.g. iOS repo on M1 host) also delegates to configured acp adapter instead of unknown_runner:m1
+    const jFile5 = path.join(dir, "events-acp-m1-2026-12.jsonl")
+    const iosRepo = "shyamsivakumar/openscan"
+    writeJsonl(jFile5, [
+      { v: 1, ts: 190, event: "runner_health", actor: "tick", data: { runner: "m1", available: true, load: 1, admission_load: 12, heavy_live: 0, heavy_cap: 2 } },
+      { v: 1, ts: 195, event: "pr_opened", repo: iosRepo, pr: 75, ticket: 75, head: HEAD_A, data: { base: "main" } }
+    ])
+    const resPlacedM1 = await runTick({
+      journalPath: jFile5,
+      dryRun: false,
+      now: 200,
+      runners: { t3: adapter, acp: acpMock },
+      decisionsPath: path.join(dir, "decisions5.json"),
+      ownerBoardPath: path.join(dir, "owner5.json"),
+      config: { repos: { [iosRepo]: { key: "OPN", platform: "ios", runner: "acp" } } }
+    })
+    expect(resPlacedM1.appended.some((e) => e.event === "launch_failed")).toBe(false)
+    const placedM1Ev = resPlacedM1.appended.find((e) => e.event === "placed")
+    const launchedM1Ev = resPlacedM1.appended.find((e) => e.event === "launched")
+    expect((placedM1Ev?.data as any)?.runner).toBe("m1")
+    expect((launchedM1Ev?.data as any)?.runner).toBe("acp")
+    expect((launchedM1Ev?.data as any)?.host).toBe("m1")
   })
 
   test("real gate tamper snapshots: clean allows merge, mid-gate change voids with gate_tampered, missing snapshot fails closed", async () => {
@@ -462,7 +485,8 @@ describe("tick.ts live safety guards", () => {
       journalPath: jClean,
       dryRun: false,
       now: 200,
-      t3: adapter,
+      config: { runner: "t3", repos: {} },
+      runners: { t3: adapter, acp: adapter },
       decisionsPath: path.join(dir, "dec-clean.json"),
       ownerBoardPath: path.join(dir, "own-clean.json"),
       gh: async (argv) => (argv[0] === "pr" && argv[1] === "view" ? [0, cleanSnapJson] : [0, ""])
@@ -481,6 +505,8 @@ describe("tick.ts live safety guards", () => {
       journalPath: jClean,
       dryRun: true,
       now: 250,
+      config: { runner: "t3", repos: {} },
+      runners: { t3: adapter, acp: adapter },
       gh: async (argv) => (argv[0] === "pr" && argv[1] === "view" ? [0, cleanSnapJson] : [0, ""])
     })
     expect(cleanMergeRes.actions.some((a) => a.kind === "gh_merge" && a.target === `${REPO_OTHER}#80`)).toBe(true)
@@ -491,6 +517,8 @@ describe("tick.ts live safety guards", () => {
       journalPath: jClean,
       dryRun: false,
       now: 250,
+      config: { runner: "t3", repos: {} },
+      runners: { t3: adapter, acp: adapter },
       decisionsPath: path.join(dir, "dec-mut.json"),
       ownerBoardPath: path.join(dir, "own-mut.json"),
       gh: async (argv) =>
@@ -514,6 +542,8 @@ describe("tick.ts live safety guards", () => {
       journalPath: jNoBefore,
       dryRun: false,
       now: 200,
+      config: { runner: "t3", repos: {} },
+      runners: { t3: adapter, acp: adapter },
       decisionsPath: path.join(dir, "dec-nb.json"),
       ownerBoardPath: path.join(dir, "own-nb.json"),
       gh: async (argv) => (argv[0] === "pr" && argv[1] === "view" ? [0, cleanSnapJson] : [0, ""])
@@ -536,6 +566,8 @@ describe("tick.ts live safety guards", () => {
       journalPath: jNoAfter,
       dryRun: false,
       now: 200,
+      config: { runner: "t3", repos: {} },
+      runners: { t3: adapter, acp: adapter },
       decisionsPath: path.join(dir, "dec-na.json"),
       ownerBoardPath: path.join(dir, "own-na.json"),
       gh: async () => [1, "gh network error"]
