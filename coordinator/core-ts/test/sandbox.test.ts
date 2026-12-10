@@ -9,6 +9,7 @@ import {
   buildPruneWorktreeCommand,
   checkHostLoadHeadroom,
   cleanupAcpWorktree,
+  DEFAULT_ACP_CONFIG_PATH,
   deliverAcpWorktree,
   loadAcpRegistry,
   makeAcpAdapter,
@@ -413,5 +414,11 @@ describe("isolation probes and host load headroom", () => {
     } finally {
       spawnSpy.mockRestore()
     }
+  })
+
+  test("DEFAULT_ACP_CONFIG_PATH resolves to repo coordinator/config/acp_runners.json", () => {
+    expect(DEFAULT_ACP_CONFIG_PATH).not.toBe("/config/acp_runners.json")
+    expect(DEFAULT_ACP_CONFIG_PATH.endsWith(path.join("coordinator", "config", "acp_runners.json"))).toBe(true)
+    expect(existsSync(DEFAULT_ACP_CONFIG_PATH)).toBe(true)
   })
 })

@@ -5,13 +5,13 @@ import os from "node:os"
 import path from "node:path"
 import { randomBytes } from "node:crypto"
 import { parseGateReply } from "./gate"
-import { appendEvents, atomicWriteJsonSync, type CoordEvent, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, errMsg, execCmd, execCmdBytes, expandHome, HEAD_RE, isPidAlive, isRecord, JOURNAL_SCHEMA_VERSION, REPO_RE, sha256Hex, sOpt, splitLines, type UnknownRecord, validSessionId } from "./state"
+import { appendEvents, atomicWriteJsonSync, type CoordEvent, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, errMsg, execCmd, execCmdBytes, expandHome, HEAD_RE, isPidAlive, isRecord, JOURNAL_SCHEMA_VERSION, REPO_RE, resolveRepoRoot, sha256Hex, sOpt, splitLines, type UnknownRecord, validSessionId } from "./state"
 
 export const DEFAULT_WORKTREE_ROOT = "/Users/agent-builder/worktrees", DEFAULT_SCRATCH_ROOT = "/Users/agent-builder/scratch"
 export const DEFAULT_BUILDER_HOME = "/Users/agent-builder", DEFAULT_WRAPPER_PATH = "/usr/local/libexec/agent-builder-exec"
 export const DEFAULT_LOG_DIR = path.join(os.homedir(), "Library", "Logs", "coordinator", "sessions")
 export const DEFAULT_INBOX_DIR = path.join(DEFAULT_STATE_DIR, "acp-inbox")
-export const DEFAULT_ACP_CONFIG_PATH = path.resolve(import.meta.dir, "../../config/acp_runners.json")
+export const DEFAULT_ACP_CONFIG_PATH = path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json")
 export const SECRET_ENV_RE = /(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i
 
 const PROBE_WT = `${DEFAULT_WORKTREE_ROOT}/_probe`, PROBE_SC = `${DEFAULT_SCRATCH_ROOT}/_probe`
