@@ -5,13 +5,13 @@ import path from "node:path"
 import { Cause, Effect, Exit } from "effect"
 import { checkAgentRulesCap, recordUiManifest, runCheckSuite, verifyUiManifest } from "./gate"
 import { analyzeSessions, planImprovements, scoreDay } from "./improve"
-import { installCoordinator, runTicketCli, runTick } from "./loop"
+import { installCoordinator, prewarmHostCheck, type PrewarmHostCheckOptions, type PrewarmHostCheckResult, runTicketCli, runTick } from "./loop"
 import {
   DEFAULT_ACP_CONFIG_PATH, DEFAULT_SCRATCH_ROOT, DEFAULT_WRAPPER_PATH, buildIsolatedCommand,
   checkHostIsolation, cleanupAcpWorktree, deliverAcpWorktree, isGateJob, killAgentPid, prepareAcpWorktree,
   runIsolationProbes, serveAcpSupervisor
 } from "./sandbox"
-import { type CoordEvent, DEFAULT_JOURNAL_DIR, JOURNAL_SCHEMA_VERSION, foldState, readJournal, resolveRepoRoot } from "./state"
+import { type CoordEvent, DEFAULT_JOURNAL_DIR, HEAD_RE, isRecord, JOURNAL_SCHEMA_VERSION, foldState, readJournal, resolveRepoRoot, sOpt } from "./state"
 
 export const CLI_VERSION = "0.2.0"
 export interface CliOutput { readonly code: number; readonly stdout?: string; readonly stderr?: string }
@@ -81,6 +81,36 @@ export function resolveCoordTickCommand(opts?: {
     ...(opts?.journalDir ? ["--journal", opts.journalDir] : []),
     ...(opts?.stateDir ? ["--state-dir", opts.stateDir] : []),
   ]
+}
+
+export function extractPrewarmTargets(events: ReadonlyArray<CoordEvent>, stateDir?: string): Array<PrewarmHostCheckOptions> {
+  const seen = new Set<string>(), out: Array<PrewarmHostCheckOptions> = []
+  for (const ev of events) {
+    if (ev.event !== "run_ended" || (ev.kind !== "build" && ev.kind !== "fix")) continue
+    const d = isRecord(ev.data) ? ev.data : null
+    const outcome = sOpt(d?.outcome)
+    if (outcome && outcome !== "finished" && outcome !== "completed") continue
+    const repo = sOpt(ev.repo), head = sOpt(ev.head)
+    if (!repo || !head || !HEAD_RE.test(head)) continue
+    const key = `${repo}@${head}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const checkout = sOpt(d?.checkout)
+    out.push({ repo, head, ...(checkout ? { checkout } : {}), ...(stateDir ? { stateDir } : {}) })
+  }
+  return out
+}
+
+export function makePrewarmWakeHook(opts?: {
+  readonly stateDir?: string
+  readonly prewarm?: (req: PrewarmHostCheckOptions) => Promise<PrewarmHostCheckResult | unknown>
+}): (events: ReadonlyArray<CoordEvent>) => void {
+  const runPrewarm = opts?.prewarm ?? prewarmHostCheck
+  return (events) => {
+    for (const target of extractPrewarmTargets(events, opts?.stateDir)) {
+      Promise.resolve().then(() => runPrewarm(target)).catch(() => {})
+    }
+  }
 }
 
 export function makeAcpWakeHandler(opts?: {
@@ -192,7 +222,11 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         const res = yield* Effect.promise(() => serveAcpSupervisor({
           stateDir: p.vals["--state-dir"], logDir: p.vals["--log-dir"], journalDir,
           configPath: p.vals["--config"] ?? DEFAULT_ACP_CONFIG_PATH, pollIntervalMs: pPoll.val,
-          onWake: makeAcpWakeHandler({ stateDir: p.vals["--state-dir"], journalDir }),
+          onWake: makeAcpWakeHandler({
+            stateDir: p.vals["--state-dir"],
+            journalDir,
+            extraHooks: [makePrewarmWakeHook({ stateDir: p.vals["--state-dir"] })],
+          }),
           workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree, cleanup: cleanupAcpWorktree },
           isolateCommand: (argv, cwd, job) => {
             const isGate = isGateJob(job?.kind, job?.taskType)

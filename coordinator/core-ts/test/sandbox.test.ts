@@ -3,7 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { randomBytes } from "node:crypto"
 import os from "node:os"
 import path from "node:path"
-import { makeAcpWakeHandler, resolveCoordTickCommand } from "../src/cli"
+import { makeAcpWakeHandler, makePrewarmWakeHook, resolveCoordTickCommand } from "../src/cli"
+import type { PrewarmHostCheckOptions } from "../src/loop"
 import {
   buildBundleInCommand,
   buildBundleOutCommand,
@@ -722,5 +723,28 @@ describe("blind gate skip, real-git shallow bundle round-trip, and event-driven 
     wake([ev])
     expect(spawned).toEqual([["/Users/me/.local/bin/coord", "tick", "--journal", "/j"]])
     expect(hookEvents).toEqual([[ev]])
+  })
+
+  test("makePrewarmWakeHook triggers prewarm only on successful build/fix run_ended with valid SHA", async () => {
+    const calls: Array<PrewarmHostCheckOptions> = []
+    const hook = makePrewarmWakeHook({
+      stateDir: "/tmp/state",
+      prewarm: async (req) => { calls.push(req); return { ok: true, cacheKey: "k", cacheHit: false, fallbackWorktree: false, check: { command: "c", exitCode: 0, output: "" } } },
+    })
+    const sha1 = "a".repeat(40), sha2 = "b".repeat(40)
+    hook([
+      { v: JOURNAL_SCHEMA_VERSION, ts: 1, event: "run_ended", kind: "gate", repo: "o/r", head: sha1, data: { outcome: "finished", checkout: "/wt" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 2, event: "run_ended", kind: "build", repo: "o/r", head: sha1, data: { outcome: "failed", checkout: "/wt" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 3, event: "run_ended", kind: "build", repo: "o/r", head: "not-a-sha", data: { outcome: "finished" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 4, event: "gate_verdict", kind: "gate", repo: "o/r", head: sha1, data: { verdict: "PASS" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 5, event: "run_ended", kind: "build", repo: "o/r", head: sha1, data: { outcome: "finished", checkout: "/co1" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 6, event: "run_ended", kind: "build", repo: "o/r", head: sha1, data: { outcome: "finished", checkout: "/co1" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 7, event: "run_ended", kind: "fix", repo: "o/r2", head: sha2, data: { outcome: "completed", checkout: "/co2" } },
+    ])
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls).toEqual([
+      { repo: "o/r", head: sha1, checkout: "/co1", stateDir: "/tmp/state" },
+      { repo: "o/r2", head: sha2, checkout: "/co2", stateDir: "/tmp/state" },
+    ])
   })
 })
