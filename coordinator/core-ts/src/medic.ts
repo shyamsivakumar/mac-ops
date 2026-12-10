@@ -164,7 +164,7 @@ export async function runReadOnlyHealer(obs: MedicObservation, model: ModelEntry
   return { ok: false, recommendedHeal: "ask_human", parseError: lastErr }
 }
 
-export interface CollectObservationsOptions { readonly events: Iterable<unknown>; readonly supervisorSessions?: unknown; readonly nowMs?: number; readonly isPidAlive?: (pid: number) => boolean }
+export interface CollectObservationsOptions { readonly events: Iterable<unknown>; readonly supervisorSessions?: unknown; readonly nowMs?: number; readonly lookbackMs?: number; readonly isPidAlive?: (pid: number) => boolean }
 const readSessionMap = (raw: unknown): Record<string, UnknownRecord> => {
   if (!isRecord(raw)) return {}
   const src = isRecord(raw.sessions) ? raw.sessions : raw, out: Record<string, UnknownRecord> = {}
@@ -172,7 +172,7 @@ const readSessionMap = (raw: unknown): Record<string, UnknownRecord> => {
   return out
 }
 export function collectMedicObservations(opts: CollectObservationsOptions): Array<MedicObservation> {
-  const nowMs = opts.nowMs ?? Date.now(), checkAlive = opts.isPidAlive ?? defaultIsPidAlive
+  const nowMs = opts.nowMs ?? Date.now(), lookbackMs = opts.lookbackMs ?? 86_400_000, checkAlive = opts.isPidAlive ?? defaultIsPidAlive
   const events: Array<unknown> = Array.isArray(opts.events) ? opts.events : Array.from(opts.events)
   const jstate = foldJournalState(events, { now: nowMs / 1000 }), sessions = readSessionMap(opts.supervisorSessions)
   const metaByKey = new Map<string, { lastActMs: number; failureCode: string | null; failureMessage: string | null; provider: string | null; runner: string | null; vendor: string | null; pausedBy: string | null; hasCheckpoint: boolean; decisionCategory: string | null }>(), decisionCat = new Map<string, string>()
@@ -200,8 +200,11 @@ export function collectMedicObservations(opts: CollectObservationsOptions): Arra
   }
   for (const r of Object.values(jstate.runs)) {
     if (r.status === "reaped" || (r.status === "ended" && !FAILED_OUTCOMES.has(r.outcome ?? "") && r.outcome !== "interrupted")) continue
+    if (r.repo && r.pr !== null && (jstate.merged_prs[`${r.repo}#${r.pr}`] || jstate.closed_prs[`${r.repo}#${r.pr}`])) continue
+    if (r.repo && r.ticket !== null && ["closed", "abandoned", "merged"].includes(jstate.tickets[`${r.repo}#${r.ticket}`]?.stage ?? "")) continue
     const meta = (typeof r.attempt === "string" ? metaByKey.get(r.attempt) : undefined) ?? (r.thread ? metaByKey.get(r.thread) : undefined) ?? metaByKey.get(r.run_id)
     const sid = r.thread ?? (Object.keys(sessions).find((s) => sessions[s]?.attempt === r.run_id || sessions[s]?.attempt === r.attempt) ?? null), srec = sid ? sessions[sid] : undefined
+    if (r.status !== "running" ? nowMs - ((r.ended_ts ?? r.last_ts) * 1000) > lookbackMs : !srec && nowMs - (r.last_ts * 1000) > lookbackMs) continue
     if (sid && srec) seenSids.add(sid)
     const pid = srec && typeof srec.pid === "number" ? srec.pid : null, processAlive = pid !== null ? checkAlive(pid) : undefined
     const isPaused = r.outcome === "interrupted" || meta?.pausedBy != null || meta?.hasCheckpoint
@@ -218,7 +221,7 @@ export function collectMedicObservations(opts: CollectObservationsOptions): Arra
   return out
 }
 
-export interface RunMedicCheckOptions { readonly journalPath?: string; readonly stateDir?: string; readonly models?: Readonly<Record<string, unknown>> | null; readonly dryRun?: boolean; readonly now?: number; readonly invokeDirect?: InvokeDirectFn; readonly isPidAlive?: (pid: number) => boolean }
+export interface RunMedicCheckOptions { readonly journalPath?: string; readonly stateDir?: string; readonly models?: Readonly<Record<string, unknown>> | null; readonly dryRun?: boolean; readonly now?: number; readonly lookbackMs?: number; readonly invokeDirect?: InvokeDirectFn; readonly isPidAlive?: (pid: number) => boolean }
 export interface MedicCheckResult { readonly checked: number; readonly soaking: number; readonly heals: number; readonly asks: number; readonly diagnoses: ReadonlyArray<MedicDiagnosis> }
 const readJsonlLines = (filePath: string): Array<unknown> => !existsSync(filePath) ? [] : splitLines(readFileSync(filePath, "utf8")).flatMap((line) => {
   if (!line.trim()) return []
@@ -231,7 +234,7 @@ export async function runMedicCheck(opts?: RunMedicCheckOptions): Promise<MedicC
   let supervisorSessions: Record<string, UnknownRecord> = {}
   if (existsSync(supPath)) try { supervisorSessions = readSessionMap(JSON.parse(readFileSync(supPath, "utf8"))) } catch { /* ignore malformed */ }
   const history = readJsonlLines(ledgerPath).filter((r): r is UnknownRecord => isRecord(r) && typeof r.targetId === "string" && asFinite(r.tsMs) !== null).map((r) => ({ targetId: r.targetId as string, ruleId: sOpt(r.ruleId), heal: (sOpt(r.heal) as MedicHealKind | null), tsMs: r.tsMs as number }))
-  const observations = collectMedicObservations({ events, supervisorSessions, nowMs, isPidAlive: opts?.isPidAlive })
+  const observations = collectMedicObservations({ events, supervisorSessions, nowMs, lookbackMs: opts?.lookbackMs, isPidAlive: opts?.isPidAlive })
   const diagnoses = observations.map((obs) => diagnoseObservation(obs, { nowMs, history }))
   if (opts?.invokeDirect) {
     const routeState = foldRoute(events, { models: opts?.models, now: nowMs / 1000 })

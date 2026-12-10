@@ -359,6 +359,35 @@ describe("collectMedicObservations & runMedicCheck", () => {
     expect(deadObs?.processAlive).toBe(false)
   })
 
+  test("excludes merged/closed PR runs, closed ticket runs, and stale runs beyond lookbackMs", () => {
+    const nowSec = 1_700_000_000
+    const events = [
+      { ts: nowSec - 100, event: "attempt_started", attempt: "pr-merged", repo: "org/repo", pr: 10, kind: "fix" },
+      { ts: nowSec - 90, event: "job_ended", attempt: "pr-merged", repo: "org/repo", pr: 10, data: { outcome: "failed", error: "boom" } },
+      { ts: nowSec - 80, event: "merged", repo: "org/repo", pr: 10, head: "abcdef1" },
+      { ts: nowSec - 100, event: "attempt_started", attempt: "pr-closed", repo: "org/repo", pr: 11, kind: "gate" },
+      { ts: nowSec - 90, event: "job_ended", attempt: "pr-closed", repo: "org/repo", pr: 11, data: { outcome: "failed", error: "boom" } },
+      { ts: nowSec - 80, event: "pr_closed", repo: "org/repo", pr: 11 },
+      { ts: nowSec - 100, event: "attempt_started", attempt: "tk-closed", repo: "org/repo", ticket: 12, kind: "build" },
+      { ts: nowSec - 90, event: "job_ended", attempt: "tk-closed", repo: "org/repo", ticket: 12, data: { outcome: "failed", error: "boom" } },
+      { ts: nowSec - 80, event: "ticket_closed", repo: "org/repo", ticket: 12 },
+      { ts: nowSec - 100_000, event: "attempt_started", attempt: "stale-ended", repo: "org/repo", ticket: 13, kind: "build" },
+      { ts: nowSec - 99_000, event: "job_ended", attempt: "stale-ended", repo: "org/repo", ticket: 13, data: { outcome: "failed", error: "old fail" } },
+      { ts: nowSec - 100_000, event: "attempt_started", attempt: "stale-orphan", repo: "org/repo", ticket: 14, kind: "build" },
+      { ts: nowSec - 100_000, event: "attempt_started", attempt: "live-old-sup", repo: "org/repo", ticket: 15, kind: "build", thread: "sess-live" },
+      { ts: nowSec - 200, event: "attempt_started", attempt: "recent-fail", repo: "org/repo", ticket: 16, kind: "build" },
+      { ts: nowSec - 150, event: "job_ended", attempt: "recent-fail", repo: "org/repo", ticket: 16, data: { outcome: "failed", error: "recent fail" } }
+    ]
+    const collected = collectMedicObservations({
+      events,
+      supervisorSessions: { sessions: { "sess-live": { session_id: "sess-live", pid: 77777, attempt: "live-old-sup", started_at: nowSec - 100_000 } } },
+      nowMs: nowSec * 1000,
+      lookbackMs: 86_400_000,
+      isPidAlive: () => true
+    })
+    expect(collected.map((o) => o.targetId).sort()).toEqual(["live-old-sup", "recent-fail"])
+  })
+
   test("runMedicCheck dryRun writes nothing and non-dryRun appends ledger and tracks history", async () => {
     const dir = makeTempDir()
     const journalPath = path.join(dir, "journal.jsonl")

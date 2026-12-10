@@ -8,6 +8,7 @@ import { serveAcpSupervisor } from "./acp"
 import { deliverAcpWorktree, prepareAcpWorktree } from "./acp_delivery"
 import * as ask from "./ask"
 import { evaluateSessions } from "./behavioral"
+import { discardCheckpoint, listCheckpoints, pauseAndCheckpoint, resumeFromCheckpoint, type CaptureMode, type PausedBy } from "./checkpoint"
 import { runCheckSuite } from "./ci"
 import * as claims from "./claims"
 import { answer as answerDecision, enqueue as enqueueDecision, pending as pendingDecisions } from "./decision_queue"
@@ -21,13 +22,16 @@ import { parse as parseJournalStream, state as foldJournalState, type CoercedEve
 import * as land from "./land"
 import * as launch from "./launch"
 import { loadEvalCases, runSelfHealingEvals } from "./learn"
+import { runMedicCheck } from "./medic"
 import * as place from "./place"
 import * as props from "./props"
 import * as reap from "./reap"
 import * as route from "./route"
 import { buildIsolatedCommand, checkHostIsolation, DEFAULT_WRAPPER_PATH, killAgentPid, runIsolationProbes } from "./sandbox"
 import * as score from "./score"
+import { listServices, registerService, startServiceProxy, unregisterService } from "./service_proxy"
 import { DEFAULT_MAX_IN_FLIGHT, collectReplayTargets, makeFakeAdapters, makeSyntheticDryRunPlan, planActivitiesFromJournal, runShell, type TargetRef } from "./shell"
+import { discoverSkills, filterSkillsForRole, renderSkillsPromptBlock } from "./skills"
 import * as start from "./start"
 import { formatStatusLine, summarizeStatus } from "./status_line"
 import { checkGateTamper, verifyWorktreeDelivery, type PrSnapshot } from "./tamper"
@@ -50,32 +54,33 @@ const VALUE_FLAG_MAP: Readonly<Record<string, keyof FlagValues>> = {
   "--worktree": "worktree", "--allowed": "allowed", "--before": "before", "--after": "after",
   "--dir": "dir", "--min": "min", "--limit": "limit", "--cases": "cases", "--out": "out",
   "--proof": "proof", "--home": "home", "--checkout": "checkout",
-  "--blocked-file": "blockedFile", "--decisions-file": "decisionsFile", "--hours": "hours",
-  "--stall-minutes": "stallMinutes", "--queue": "queuePath"
+  "--blocked-file": "blockedFile", "--decisions-file": "decisionsFile", "--hours": "hours", "--stall-minutes": "stallMinutes", "--queue": "queuePath",
+  "--script": "script", "--project": "project", "--branch": "branch", "--port": "port", "--pid": "pid", "--host": "host", "--health-path": "healthPath",
+  "--proxy-port": "proxyPort", "--session": "session", "--id": "id", "--reason": "reason", "--by": "by", "--runner": "runner", "--model": "model",
+  "--steer": "steer", "--revision": "revision", "--capture-mode": "captureMode", "--roots": "roots", "--manifest": "manifest", "--role": "role", "--max-bytes": "maxBytes"
 }
 const BOOL_FLAG_MAP: Readonly<Record<string, keyof FlagBools>> = {
   "--json": "json", "--dry-run": "dryRun", "--offline-replay": "offlineReplay", "--all-deciders": "allDeciders",
   "--props": "withProps", "--assert-aplus": "assertAplus", "--auto": "auto", "--full": "full", "--verify": "verify",
-  "--once": "once"
+  "--once": "once", "--include-user": "includeUser", "--sandbox-only": "sandboxOnly"
 }
 interface FlagValues {
-  journalPath?: string; decisions?: string; ownerBoard?: string; configPath?: string; modelsPath?: string
-  since?: string; until?: string; workflow?: string; moduleName?: string; repo?: string; pr?: string; head?: string
-  base?: string; mutate?: string; maxInFlight?: string; day?: string; now?: string
-  stateDir?: string; logDir?: string; journalDir?: string; pollInterval?: string
-  worktree?: string; allowed?: string; before?: string; after?: string
-  dir?: string; min?: string; limit?: string; cases?: string; out?: string
-  proof?: string; home?: string; checkout?: string
-  blockedFile?: string; decisionsFile?: string; hours?: string; stallMinutes?: string; queuePath?: string
+  journalPath?: string; decisions?: string; ownerBoard?: string; configPath?: string; modelsPath?: string; since?: string; until?: string; workflow?: string
+  moduleName?: string; repo?: string; pr?: string; head?: string; base?: string; mutate?: string; maxInFlight?: string; day?: string; now?: string
+  stateDir?: string; logDir?: string; journalDir?: string; pollInterval?: string; worktree?: string; allowed?: string; before?: string; after?: string
+  dir?: string; min?: string; limit?: string; cases?: string; out?: string; proof?: string; home?: string; checkout?: string
+  blockedFile?: string; decisionsFile?: string; hours?: string; stallMinutes?: string; queuePath?: string; script?: string; project?: string; branch?: string
+  port?: string; pid?: string; host?: string; healthPath?: string; proxyPort?: string; session?: string; id?: string; reason?: string; by?: string
+  runner?: string; model?: string; steer?: string; revision?: string; captureMode?: string; roots?: string; manifest?: string; role?: string; maxBytes?: string
 }
 interface FlagBools {
   json: boolean; dryRun: boolean; offlineReplay: boolean; allDeciders: boolean; withProps: boolean; assertAplus: boolean
-  auto: boolean; full: boolean; verify: boolean; once: boolean
+  auto: boolean; full: boolean; verify: boolean; once: boolean; includeUser: boolean; sandboxOnly: boolean
 }
 interface ParsedFlags extends FlagValues, FlagBools { readonly positional: Array<string>; readonly journalPaths: Array<string>; readonly error?: string }
 
 const parseFlags = (args: ReadonlyArray<string>, allowedFlags: ReadonlySet<string>): ParsedFlags => {
-  const bools: FlagBools = { json: false, dryRun: false, offlineReplay: false, allDeciders: false, withProps: false, assertAplus: false, auto: false, full: false, verify: false, once: false }
+  const bools: FlagBools = { json: false, dryRun: false, offlineReplay: false, allDeciders: false, withProps: false, assertAplus: false, auto: false, full: false, verify: false, once: false, includeUser: false, sandboxOnly: false }
   const vals: FlagValues = {}
   const positional: Array<string> = []
   const journalPaths: Array<string> = []
@@ -128,7 +133,11 @@ const formatHelp = (): string => [
   "  coord check [--full] [--dry-run] [--proof <p>] [--repo <p>] [--json]",
   "  coord heavy <status|run> ...",
   "  coord ticket <list|view|status|validate|open|close> ...",
-  "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--json]"
+  "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--json]",
+  "  coord proxy <register|unregister|ls|serve> ...",
+  "  coord medic [--journal <p>] [--state-dir <p>] [--models <p>] [--dry-run] [--now <ms>] [--json]",
+  "  coord checkpoint <pause|resume|ls|discard> ...",
+  "  coord skills <ls|prompt> [--repo <p>] [--role <r>] [--sandbox-only] [--include-user] [--json]"
 ].join("\n")
 
 const collectAutoSessionPaths = (): Array<string> => {
@@ -655,6 +664,105 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         if (f.json) return { code: res.ok ? 0 : 1, stdout: JSON.stringify(res, null, 2) }
         return { code: res.ok ? 0 : 1, stdout: [`install [${res.dryRun ? "DRY-RUN" : res.verifyOnly ? "VERIFY" : "LIVE"}] ok=${res.ok} release=${res.releaseTag}`, `bin=${res.binLink}`, ...res.plists.map((p) => `plist=${p}`), ...(res.issues?.length ? res.issues.map((i) => `issue: ${i}`) : [])].join("\n") }
       } catch (err) { return { code: 1, stderr: `coord install: ${errMsg(err)}` } }
+    }
+    if (cmd === "proxy") {
+      const [sub, ...sr] = rest
+      if (sub === "ls") {
+        const f = parseFlags(sr, new Set(["--state-dir", "--json"]))
+        if (f.error || f.positional.length > 0) return { code: 1, stderr: `coord proxy ls: ${f.error ?? `unexpected argument ${f.positional[0]}`}` }
+        const services = listServices({ stateDir: f.stateDir })
+        return { code: 0, stdout: f.json ? JSON.stringify({ services }, null, 2) : services.length === 0 ? "none" : services.map((s) => `${s.host} -> 127.0.0.1:${s.port} (pid=${s.pid}, worktree=${s.worktree})`).join("\n") }
+      }
+      if (sub === "register") {
+        const f = parseFlags(sr, new Set(["--script", "--project", "--branch", "--worktree", "--port", "--pid", "--health-path", "--proxy-port", "--state-dir", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord proxy register: ${f.error}` }
+        if (!f.script || !f.project) return { code: 1, stderr: "coord proxy register: --script and --project are required" }
+        const pPort = parseOptNum(f.port, "--port"), pPid = parseOptNum(f.pid, "--pid"), pProxy = parseOptNum(f.proxyPort, "--proxy-port")
+        for (const p of [pPort, pPid, pProxy]) if (p.error) return { code: 1, stderr: `coord proxy register: ${p.error}` }
+        try {
+          const res = yield* Effect.promise(() => registerService({ script: f.script!, project: f.project!, branch: f.branch, worktree: f.worktree, port: pPort.value, pid: pPid.value, healthPath: f.healthPath, proxyPort: pProxy.value, stateDir: f.stateDir }))
+          return { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : `${res.record.host} -> 127.0.0.1:${res.record.port} (${res.record.url})` }
+        } catch (err) { return { code: 1, stderr: `coord proxy register: ${errMsg(err)}` } }
+      }
+      if (sub === "unregister") {
+        const f = parseFlags(sr, new Set(["--host", "--worktree", "--script", "--state-dir", "--json"]))
+        if (f.error) return { code: 1, stderr: `coord proxy unregister: ${f.error}` }
+        if (!f.host && !f.worktree && !f.script) return { code: 1, stderr: "coord proxy unregister: pass at least one of --host, --worktree, or --script" }
+        const res = unregisterService({ host: f.host, worktree: f.worktree, script: f.script, stateDir: f.stateDir })
+        return { code: 0, stdout: f.json ? JSON.stringify(res) : `removed=${res.removed}` }
+      }
+      if (sub === "serve") {
+        const f = parseFlags(sr, new Set(["--host", "--port", "--state-dir", "--json"])), pPort = parseOptNum(f.port, "--port")
+        if (f.error || pPort.error) return { code: 1, stderr: `coord proxy serve: ${f.error ?? pPort.error}` }
+        try {
+          const handle = startServiceProxy({ listenHost: f.host, listenPort: pPort.value, stateDir: f.stateDir })
+          console.log(f.json ? JSON.stringify({ ok: true, host: handle.host, port: handle.port }) : `service proxy listening on http://${handle.host}:${handle.port}`)
+          yield* Effect.promise(() => new Promise<void>((resolve) => { const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); void handle.stop().finally(resolve) }; process.on("SIGINT", stop); process.on("SIGTERM", stop) }))
+          return { code: 0 }
+        } catch (err) { return { code: 1, stderr: `coord proxy serve: ${errMsg(err)}` } }
+      }
+      return { code: 1, stderr: "coord proxy: expected subcommand <register|unregister|ls|serve>" }
+    }
+    const readModelsArg = async (p: string | undefined): Promise<{ readonly obj?: UnknownRecord; readonly err?: string }> => {
+      if (!p) return {}
+      try { const raw = JSON.parse(await readFile(path.resolve(p), "utf8")); return isRecord(raw) ? { obj: raw } : { err: "--models must be a JSON object" } }
+      catch (err) { return { err: `failed reading --models: ${errMsg(err)}` } }
+    }
+    if (cmd === "medic") {
+      const f = parseFlags(rest, new Set(["--journal", "--state-dir", "--models", "--dry-run", "--now", "--json"])), pNow = parseOptNum(f.now, "--now")
+      if (f.error || f.positional.length > 0 || pNow.error) return { code: 1, stderr: `coord medic: ${f.error ?? pNow.error ?? `unexpected argument ${f.positional[0]}`}` }
+      const mods = yield* Effect.promise(() => readModelsArg(f.modelsPath))
+      if (mods.err) return { code: 1, stderr: `coord medic: ${mods.err}` }
+      try {
+        const res = yield* Effect.promise(() => runMedicCheck({ journalPath: f.journalPath, stateDir: f.stateDir, models: mods.obj, dryRun: f.dryRun, now: pNow.value }))
+        return { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : [`medic [${f.dryRun ? "DRY-RUN" : "LIVE"}]: checked=${res.checked} soaking=${res.soaking} heals=${res.heals} asks=${res.asks}`, ...res.diagnoses.map((d) => `  [${d.action}] ${d.targetId}: rule=${d.rule?.id ?? "none"} heal=${d.heal ?? "-"} (${d.reason})`)].join("\n") }
+      } catch (err) { return { code: 1, stderr: `coord medic: ${errMsg(err)}` } }
+    }
+    if (cmd === "checkpoint") {
+      const [sub, ...sr] = rest
+      if (sub === "ls") {
+        const f = parseFlags(sr, new Set(["--state-dir", "--json"]))
+        if (f.error || f.positional.length > 0) return { code: 1, stderr: `coord checkpoint ls: ${f.error ?? `unexpected argument ${f.positional[0]}`}` }
+        const cps = listCheckpoints(f.stateDir)
+        return { code: 0, stdout: f.json ? JSON.stringify({ checkpoints: cps }, null, 2) : cps.length === 0 ? "none" : cps.map((c) => `${c.checkpointId} [${c.status} rev=${c.revision}] ${c.fromRunner ?? "-"}:${c.fromModel ?? "-"} -> ${c.swappedToRunner ?? "-"}:${c.swappedToModel ?? "-"} (${c.reason})`).join("\n") }
+      }
+      if (sub === "pause") {
+        const f = parseFlags(sr, new Set(["--session", "--id", "--state-dir", "--by", "--reason", "--steer", "--capture-mode", "--dry-run", "--now", "--json"])), pNow = parseOptNum(f.now, "--now")
+        if (f.error || pNow.error || !f.session) return { code: 1, stderr: `coord checkpoint pause: ${f.error ?? pNow.error ?? "--session <id> is required"}` }
+        const res = yield* Effect.promise(() => pauseAndCheckpoint({ sessionId: f.session, checkpointId: f.id, stateDir: f.stateDir, pausedBy: (f.by === "medic" || f.by === "governor" ? f.by : "user") as PausedBy, reason: f.reason, steerNote: f.steer, captureMode: (f.captureMode === "local" || f.captureMode === "bundle-out" ? f.captureMode : "auto") as CaptureMode, dryRun: f.dryRun, now: pNow.value }))
+        return res.ok ? { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : `${res.dryRun ? "[DRY-RUN] " : ""}paused ${res.checkpoint.checkpointId} rev=${res.checkpoint.revision} sha=${res.checkpoint.capturedSha ?? "-"}` } : { code: 1, stderr: `coord checkpoint pause: ${res.error}` }
+      }
+      if (sub === "resume") {
+        const f = parseFlags(sr, new Set(["--id", "--state-dir", "--revision", "--runner", "--model", "--steer", "--models", "--dry-run", "--now", "--json"])), pRev = parseOptNum(f.revision, "--revision"), pNow = parseOptNum(f.now, "--now")
+        if (f.error || pRev.error || pNow.error || !f.id) return { code: 1, stderr: `coord checkpoint resume: ${f.error ?? pRev.error ?? pNow.error ?? "--id <checkpointId> is required"}` }
+        const mods = yield* Effect.promise(() => readModelsArg(f.modelsPath))
+        if (mods.err) return { code: 1, stderr: `coord checkpoint resume: ${mods.err}` }
+        const res = yield* Effect.promise(() => resumeFromCheckpoint({ checkpointId: f.id!, stateDir: f.stateDir, expectedRevision: pRev.value, runner: f.runner, model: f.model, steerNote: f.steer, routeState: mods.obj ? route.fold([], { models: mods.obj }) : undefined, dryRun: f.dryRun, now: pNow.value }))
+        return res.ok ? { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : `${res.dryRun ? "[DRY-RUN] " : ""}resumed ${res.checkpoint.checkpointId} rev=${res.checkpoint.revision} -> ${res.targetRunner}/${res.targetModel ?? "default"}` } : { code: 1, stdout: f.json ? JSON.stringify(res) : undefined, stderr: f.json ? undefined : `coord checkpoint resume: ${res.error}` }
+      }
+      if (sub === "discard") {
+        const f = parseFlags(sr, new Set(["--id", "--state-dir", "--revision", "--json"])), pRev = parseOptNum(f.revision, "--revision")
+        if (f.error || pRev.error || !f.id) return { code: 1, stderr: `coord checkpoint discard: ${f.error ?? pRev.error ?? "--id <checkpointId> is required"}` }
+        const res = discardCheckpoint(f.id, f.stateDir, pRev.value)
+        return res.ok ? { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : `discarded ${res.checkpoint.checkpointId} rev=${res.checkpoint.revision}` } : { code: 1, stdout: f.json ? JSON.stringify(res) : undefined, stderr: f.json ? undefined : `coord checkpoint discard: ${res.error}` }
+      }
+      return { code: 1, stderr: "coord checkpoint: expected subcommand <pause|resume|ls|discard>" }
+    }
+    if (cmd === "skills") {
+      const [sub, ...sr] = rest
+      if (sub === "ls" || sub === "prompt") {
+        const f = parseFlags(sr, new Set(["--repo", "--roots", "--manifest", "--worktree", "--include-user", "--sandbox-only", "--role", "--max-bytes", "--json"])), pMax = parseOptNum(f.maxBytes, "--max-bytes")
+        if (f.error || pMax.error) return { code: 1, stderr: `coord skills ${sub}: ${f.error ?? pMax.error}` }
+        const extraRoots = f.roots ? f.roots.split(",").map((s) => s.trim()).filter(Boolean) : undefined, repoRoot = f.repo ?? resolveRepoRoot()
+        if (sub === "ls") {
+          const disc = discoverSkills({ repoRoot, extraRoots, manifestPath: f.manifest, sandboxWorktree: f.worktree, includeUserGlobal: f.includeUser })
+          const skills = filterSkillsForRole(disc.skills, { role: f.role, sandboxOnly: f.sandboxOnly, roleMap: disc.manifest.roleMap })
+          return { code: 0, stdout: f.json ? JSON.stringify({ skills, skipped: disc.skipped, warnings: disc.warnings }, null, 2) : skills.length === 0 ? "none" : skills.map((s) => `${s.name} [${s.source}${s.readableInSandbox ? ",sandbox" : ""}] ${s.description}`).join("\n") }
+        }
+        const res = renderSkillsPromptBlock({ repoRoot, extraRoots, manifestPath: f.manifest, sandboxWorktree: f.worktree, includeUserGlobal: f.includeUser, sandboxOnly: f.sandboxOnly, role: f.role, maxBytes: pMax.value, relativeToRoot: true })
+        return { code: 0, stdout: f.json ? JSON.stringify(res, null, 2) : res.text }
+      }
+      return { code: 1, stderr: "coord skills: expected subcommand <ls|prompt>" }
     }
     return { code: 1, stderr: `coord: unknown command ${cmd}` }
   })
