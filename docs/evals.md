@@ -1,11 +1,16 @@
-# mac-ops evals
+# mac-ops evals (Archived / Historical)
 
-The governor and controller are measured on safety and liveness under
-replayed load, against the current policy in this repository. Older llmwiki
-simulations are history, not proof of the installed controller. Method:
+> **Archived / Historical:** The legacy Python governor/controller and TLC
+> replay specification below document an earlier architecture and are preserved
+> for historical context only. Active verification and scoring live in
+> `coordinator/core-ts/` (`coord check`, `coord score`, `coord improve`, and
+> `coord probe`).
+
+The legacy governor and controller were measured on safety and liveness under
+replayed load against the prior policy in this repository. Older llmwiki
+simulations are history, not proof of any installed controller. Method:
 [outcome evaluation method](https://github.com/shyamsivakumar/sams-llm-wiki/blob/main/source/docs/explanation/outcome-evaluation-method.md)
-(llmwiki). Lifecycles: [governor](state-charts/governor.md),
-[controller](state-charts/controller.md).
+(llmwiki).
 
 ## Ship and score (2026-10-28)
 
@@ -51,7 +56,7 @@ with the independent replay runner; builders develop against the rest.
 Replay the real admission and controller functions with a fake clock and
 captured process-control effects.
 
-## Hard stops (safety replay)
+## Legacy Hard Stops (Historical Safety Replay)
 
 These Boolean properties are **hard stops**. Zero violations across all
 replayed events is required to merge or deploy controller or admission
@@ -96,7 +101,7 @@ These properties are Boolean and timing checks. Optional advisory triage of
 incident prose only. Required judging cost for hard stops and scorecards:
 zero.
 
-## When checks run
+## Legacy When Checks Run (Historical)
 
 | When | Hard stops | Scorecards |
 | --- | --- | --- |

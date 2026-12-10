@@ -21,14 +21,14 @@
     "message": "git stash is shared by every worktree; commit a WIP instead (docs/conventions.md)"
   },
   {
-    "id": "no-git-stash",
+    "id": "no-git-stash-sh",
     "check": "grep",
     "paths": "*.sh",
     "pattern": "\\bgit\\s+stash\\b",
     "message": "git stash is shared by every worktree; commit a WIP instead (docs/conventions.md)"
   },
   {
-    "id": "no-git-stash",
+    "id": "no-git-stash-py",
     "check": "grep",
     "paths": "*.py",
     "pattern": "\\bgit\\s+stash\\b",
