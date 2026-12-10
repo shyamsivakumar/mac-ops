@@ -175,5 +175,23 @@ describe("CLI smoke tests via runCli", () => {
     const instJson = JSON.parse(inst.stdout ?? "{}")
     expect(instJson.ok).toBe(true)
     expect(instJson.dryRun).toBe(true)
+
+    const badTickFlag = await Effect.runPromise(runCli(["tick", "--daily"]))
+    expect(badTickFlag.code).toBe(1)
+    expect(badTickFlag.stderr).toContain("--daily")
+
+    const help = await Effect.runPromise(runCli(["--help"]))
+    expect(help.code).toBe(0)
+    expect(help.stdout).toContain("coord tick")
+    expect(help.stdout).toContain("--repo")
+    expect(help.stdout).toContain("--state-dir")
+    expect(help.stdout).toContain("--interval")
+    expect(help.stdout).toContain("coord acp-serve")
+    expect(help.stdout).toContain("[--journal <p>]")
+
+    const acpJournal = await Effect.runPromise(runCli(["acp-serve", "--journal", "/tmp/j", "--poll-interval", "not-a-num"]))
+    expect(acpJournal.code).toBe(1)
+    expect(acpJournal.stderr).toContain("Invalid --poll-interval")
+    expect(acpJournal.stderr).not.toContain("--journal")
   })
 })

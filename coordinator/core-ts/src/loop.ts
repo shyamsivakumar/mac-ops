@@ -22,7 +22,7 @@ export interface CompletedRun {
   readonly worktree: string; readonly runner: string; readonly model?: string | null; readonly thread?: string | null
   readonly sessionId?: string; readonly attempt?: string; readonly acceptanceCriteria?: string; readonly bundlePath?: string
 }
-export interface TicketRepoConfig { readonly repo: string; readonly checkout?: string; readonly maxBuilders?: number }
+export interface TicketRepoConfig { readonly repo: string; readonly checkout?: string; readonly maxBuilders?: number; readonly uiVisualGate?: boolean }
 export interface TicketConfigResult { readonly maxLiveThreads: number; readonly repos: ReadonlyArray<TicketRepoConfig> }
 export interface LaunchRequest {
   readonly repo: string; readonly ticket: number; readonly runner: string; readonly prompt: string; readonly attempt: string; readonly kind: "build" | "fix"
@@ -98,12 +98,14 @@ export function buildPureBuilderPrompt(input: {
   readonly repo: string; readonly ticket: number; readonly title: string; readonly body: string; readonly repoRoot: string; readonly repairFindings?: string | null
 }): string {
   let rules = ""; try { rules = readFileSync(path.join(path.resolve(input.repoRoot), "coordinator", "config", "AGENT-RULES.md"), "utf8").trim() } catch {}
-  const skills = discoverRepoSkills(input.repoRoot).text
+  const skillsRes = discoverRepoSkills(input.repoRoot)
+  const skillsNotice = skillsRes.omittedCount > 0 ? `(${skillsRes.omittedCount} additional repo skill(s) omitted due to byte budget; inspect .agents/skills/ if needed)` : ""
+  const skills = [skillsRes.text, skillsNotice].filter(Boolean).join("\n")
   return [
     `Ticket: ${input.repo}#${input.ticket}`, `Title: ${input.title.trim()}`, `Body:\n${input.body.trim()}`,
     ...(rules ? [`Rules (AGENT-RULES.md):\n${rules}`] : []), ...(skills ? [`Repo Skills:\n${skills}`] : []),
-    ...(input.repairFindings ? [`Gate Findings (fix ONLY these):\n${input.repairFindings.trim()}`] : []),
-    "Instructions: Edit inside your assigned worktree only, run local repo checks, and commit your changes. Do not call gh, write PR essays, or run self-review/self-gate."
+    ...(input.repairFindings ? [`Gate Findings (fix only these):\n${input.repairFindings.trim()}`] : []),
+    "Instructions: Edit inside your assigned worktree only, run local repo checks, and commit your changes. Do not call gh, write PR essays, or run self-review/self-gate. Time budget: 15m. If the sandbox, toolchain, or environment is broken and blocks progress, stop without committing and emit a line 'BLOCKED_ENV: <concrete reason>'."
   ].join("\n\n")
 }
 
@@ -114,7 +116,7 @@ export function loadTicketRepos(repoRoot: string, filterRepo?: string): TicketCo
     const p = JSON.parse(readFileSync(path.join(path.resolve(repoRoot), "coordinator", "config", "tickets.json"), "utf8")) as unknown
     if (isRecord(p)) { if (typeof p.maxLiveThreads === "number" && Number.isFinite(p.maxLiveThreads)) maxLiveThreads = p.maxLiveThreads; if (isRecord(p.repos)) rawRepos = p.repos }
   } catch {}
-  const toCfg = (repo: string, v: unknown): TicketRepoConfig => { const r = isRecord(v) ? v : {}, co = sOpt(r.checkout); return { repo, ...(co ? { checkout: expandHome(co) } : {}), ...(typeof r.maxBuilders === "number" ? { maxBuilders: r.maxBuilders } : {}) } }
+  const toCfg = (repo: string, v: unknown): TicketRepoConfig => { const r = isRecord(v) ? v : {}, co = sOpt(r.checkout); return { repo, ...(co ? { checkout: expandHome(co) } : {}), ...(typeof r.maxBuilders === "number" ? { maxBuilders: r.maxBuilders } : {}), ...(typeof r.uiVisualGate === "boolean" ? { uiVisualGate: r.uiVisualGate } : {}) } }
   return filterRepo ? { maxLiveThreads, repos: [toCfg(filterRepo, rawRepos[filterRepo])] } : { maxLiveThreads, repos: Object.entries(rawRepos).filter(([, v]) => !isRecord(v) || v.maxBuilders !== 0).map(([r, v]) => toCfg(r, v)) }
 }
 
@@ -221,7 +223,36 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
   const emitted: Array<CoordEvent> = [], notes: Array<string> = [], admitted: Array<string> = [], completed: Array<string> = [], decisionsOpened: Array<string> = []
   const jr = await readJournal(journalDir).catch(() => ({ events: [] as Array<CoordEvent>, unknown: [], unreadable: 0 }))
   const state = foldState(jr.events, nowMs), expiredEvents = expireLeases(state, nowMs); emitted.push(...expiredEvents)
+  if (expiredEvents.length > 0 && !dryRun) {
+    const expiredTargets = new Set<string>()
+    for (const ev of expiredEvents) {
+      const dt = isRecord(ev.data) ? sOpt(ev.data.target) : null
+      if (dt) expiredTargets.add(dt); else if (ev.repo && ev.ticket != null) expiredTargets.add(`${ev.repo}#${ev.ticket}`)
+    }
+    if (expiredTargets.size > 0) {
+      await (async () => {
+        const adapter = makeAcpAdapter({ stateDir }), sessions = await adapter.list()
+        let supSessions: Record<string, unknown> = {}
+        try { const raw = JSON.parse(await readFile(path.join(stateDir, "acp-supervisor.json"), "utf8")) as unknown; if (isRecord(raw) && isRecord(raw.sessions)) supSessions = raw.sessions } catch {}
+        const matchesTarget = (txt: string | null | undefined) => {
+          if (!txt) return false
+          for (const tgt of expiredTargets) {
+            const idx = txt.indexOf(tgt); if (idx === -1) continue
+            const before = idx === 0 ? "" : txt[idx - 1]!, after = idx + tgt.length >= txt.length ? "" : txt[idx + tgt.length]!
+            if ((!before || !/[A-Za-z0-9_#/-]/.test(before)) && (!after || !/[0-9]/.test(after))) return true
+          }
+          return false
+        }
+        for (const [sid, st] of Object.entries(sessions)) {
+          if (!st.active) continue
+          const supRow = isRecord(supSessions[sid]) ? supSessions[sid] : null
+          if (matchesTarget(st.title) || matchesTarget(supRow ? sOpt(supRow.title) : null) || matchesTarget(supRow ? sOpt(supRow.attempt) : null)) await adapter.stop(sid)
+        }
+      })().catch(() => {})
+    }
+  }
   const headroom = checkHostLoadHeadroom(opts.maxLoad), issueMap = new Map<string, TicketIssue>()
+  if (opts.issues) for (const iss of opts.issues) issueMap.set(`${iss.repo}#${iss.number}`, iss)
 
   if (headroom.ok) {
     const issues: Array<TicketIssue> = opts.issues ? [...opts.issues] : []
@@ -248,16 +279,21 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
   const dispatchGate = async (g: { repo: string; ticket: number; pr: number | null; head: string; base: string; branch: string; checkout: string; builderRunner: string; builderModel: string | null; builderThread: string | null; acceptanceCriteria: string; diff: string; chk: { command: string; exitCode: number; output: string }; bundlePath?: string; worktreeForCleanup?: string; inline: boolean }) => {
     const target = `${g.repo}#${g.ticket}`, gateAttempt = `gate:${target}:${g.head.slice(0, 7)}`
     emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "check_ran", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, data: { command: g.chk.command, exit_code: g.chk.exitCode } })
-    const gatePrompt = buildBlindGatePrompt({ repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, acceptanceCriteria: g.acceptanceCriteria, diff: g.diff, checkCommand: g.chk.command, checkExitCode: g.chk.exitCode, checkOutput: g.chk.output })
+    if (g.chk.exitCode !== 0) {
+      await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, branch: g.branch, checkout: g.checkout, builderRunner: g.builderRunner, acceptanceCriteria: g.acceptanceCriteria, decisionVerdict: "FAIL", repairFindings: g.chk.output, bundlePath: g.bundlePath, worktreeForCleanup: g.worktreeForCleanup, emitted, completed, decisionsOpened, notes })
+      return
+    }
+    const uiVisual = Boolean(repoCfgMap.get(g.repo)?.uiVisualGate && issueMap.get(target)?.labels.includes("type:ui"))
+    const gatePrompt = buildBlindGatePrompt({ repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, acceptanceCriteria: g.acceptanceCriteria, diff: g.diff, checkCommand: g.chk.command, checkExitCode: g.chk.exitCode, checkOutput: g.chk.output, uiVisual })
     const builderVendor = vendorOf(g.builderModel) ?? (g.builderRunner === "claude" ? "anthropic" : g.builderRunner === "codex" ? "openai" : null), gateRunner = builderVendor === "anthropic" ? "codex" : "claude"
     if (g.inline) {
       const rev = opts.runGateReviewer ? await opts.runGateReviewer({ prompt: gatePrompt, runner: gateRunner, repo: g.repo, ticket: g.ticket, head: g.head }) : { reply: "", reviewerModel: gateRunner === "claude" ? "claude-opus" : "gpt-6.2-sol", thread: `gate-${nowSec}` }
-      const decision = decideGate([{ reply: rev.reply, reviewerModel: rev.reviewerModel ?? null, thread: rev.thread ?? null }], { head: g.head, builderVendor, builderThread: g.builderThread })
+      const decision = decideGate([{ reply: rev.reply, reviewerModel: rev.reviewerModel ?? null, thread: rev.thread ?? null }], { head: g.head, builderVendor, builderThread: g.builderThread, uiVisual })
       emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "gate_verdict", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, model: rev.reviewerModel ?? null, runner: gateRunner, thread: rev.thread ?? null, data: { verdict: decision.verdict, rejected: decision.rejected } })
       await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, branch: g.branch, checkout: g.checkout, builderRunner: g.builderRunner, acceptanceCriteria: g.acceptanceCriteria, decisionVerdict: decision.verdict, repairFindings: rev.reply || g.chk.output, bundlePath: g.bundlePath, worktreeForCleanup: g.worktreeForCleanup, emitted, completed, decisionsOpened, notes })
     } else {
       const gateModel = pickRunnerModel(repoRoot, gateRunner) ?? (gateRunner === "claude" ? "claude-opus" : "gpt-6.2-sol")
-      if (!dryRun) await makeAcpAdapter({ stateDir, runnerName: gateRunner }).start({ attempt: gateAttempt, kind: "gate", title: `Gate ${target}`, brief: gatePrompt, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, runner: gateRunner, base: g.base, branch: g.branch, checkout: g.checkout, ...(gateModel ? { modelSelection: { model: gateModel } } : {}) })
+      if (!dryRun) await makeAcpAdapter({ stateDir, runnerName: gateRunner }).start({ attempt: gateAttempt, kind: "gate", title: `Gate ${target}`, brief: gatePrompt, repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, runner: gateRunner, base: g.base, branch: g.branch, checkout: g.checkout, uiVisual, ...(gateModel ? { modelSelection: { model: gateModel } } : {}) })
       emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "run_started", actor: "tick", repo: g.repo, ticket: g.ticket, pr: g.pr, head: g.head, runner: gateRunner, model: gateModel, attempt: gateAttempt, kind: "gate" })
     }
   }
@@ -283,7 +319,8 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
     const bd = isRecord(bRun?.data) ? bRun.data : {}, builderRunner = sOpt(bRun?.runner) ?? sOpt(bd.runner) ?? "claude"
     const builderVendor = sOpt(vd.builderVendor) ?? vendorOf(bRun?.model ?? sOpt(bd.model)) ?? (builderRunner === "claude" ? "anthropic" : builderRunner === "codex" ? "openai" : null)
     const reviewerModel = sOpt(vEv.model) ?? sOpt(vd.reviewerModel), reply = typeof vd.reply === "string" ? vd.reply : undefined
-    const decision = decideGate([{ ...(reply !== undefined ? { reply } : {}), ...(sOpt(vd.verdict) ? { verdict: sOpt(vd.verdict)! } : {}), reviewerModel, thread: vEv.thread ?? null }], { head, builderVendor, builderThread: bRun?.thread ?? null })
+    const uiVisual = Boolean(repoCfgMap.get(repo)?.uiVisualGate && issueMap.get(target)?.labels.includes("type:ui"))
+    const decision = decideGate([{ ...(reply !== undefined ? { reply } : {}), ...(sOpt(vd.verdict) ? { verdict: sOpt(vd.verdict)! } : {}), reviewerModel, thread: vEv.thread ?? null }], { head, builderVendor, builderThread: bRun?.thread ?? null, uiVisual })
     const branch = sOpt(vd.branch) ?? sOpt(bd.branch) ?? `coord/t-${ticket}`, checkout = sOpt(vd.checkout) ?? sOpt(bd.checkout) ?? repoCfgMap.get(repo)?.checkout ?? ""
     await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo, ticket, pr: vEv.pr ?? bRun?.pr ?? null, head, branch, checkout, builderRunner, acceptanceCriteria: issueMap.get(target)?.body ?? "", decisionVerdict: decision.verdict, repairFindings: reply ?? sOpt(vd.reason) ?? decision.verdict, emitted, completed, decisionsOpened, notes })
   }
@@ -404,7 +441,7 @@ export async function installCoordinator(opts: InstallOptions): Promise<InstallR
 /** Minimal `coord ticket <list|open|close>` wrapper over `gh`. */
 export async function runTicketCli(argv: ReadonlyArray<string>, opts?: { readonly gh?: GhFn }): Promise<{ readonly code: number; readonly stdout?: string; readonly stderr?: string }> {
   const [sub, ...rest] = argv, gh = opts?.gh ?? defaultGh
-  if (!sub || sub === "--help" || sub === "-h") return { code: 0, stdout: "Usage:\n  coord ticket list [--repo owner/repo] [--label lbl] [--json]\n  coord ticket open --repo owner/repo --title t (--body b | --body-file p) [--labels lbls] [--dry-run] [--json]\n  coord ticket close <num> --repo owner/repo [--comment c] [--dry-run] [--json]" }
+  if (!sub || sub === "--help" || sub === "-h") return { code: 0, stdout: "Usage:\n  coord ticket list [--repo owner/repo] [--label|--labels lbl] [--json]\n  coord ticket open --repo owner/repo --title t (--body b | --body-file|--file p) [--labels|--label lbls] [--dry-run] [--json]\n  coord ticket close <num> --repo owner/repo [--comment c] [--dry-run] [--json]" }
   const vals: Record<string, string> = {}, bools = new Set<string>(), pos: Array<string> = []
   for (let i = 0; i < rest.length; i += 1) {
     const a = rest[i]!

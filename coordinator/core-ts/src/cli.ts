@@ -15,27 +15,41 @@ import { DEFAULT_JOURNAL_DIR, JOURNAL_SCHEMA_VERSION, foldState, readJournal, re
 export const CLI_VERSION = "0.2.0"
 export interface CliOutput { readonly code: number; readonly stdout?: string; readonly stderr?: string }
 
-const BOOL_FLAGS = new Set(["--json", "--dry-run", "--full", "--verify", "--daily"])
-const VALUE_FLAGS = new Set([
-  "--journal", "--journal-dir", "--state-dir", "--log-dir", "--config", "--poll-interval",
-  "--now", "--day", "--repo", "--proof", "--home", "--checkout", "--dir", "--head", "--min",
-  "--sessions", "--min-outliers", "--interval"
-])
+type FlagSpec = { readonly bools: ReadonlySet<string>; readonly vals: ReadonlySet<string> }
+const flagSpec = (bools: ReadonlyArray<string>, vals: ReadonlyArray<string>): FlagSpec => ({ bools: new Set(bools), vals: new Set(vals) })
 
-function parseArgs(args: ReadonlyArray<string>): { vals: Record<string, string>; bools: Set<string>; pos: Array<string>; error?: string } {
+const UI_EVIDENCE_FLAGS: Record<string, FlagSpec> = {
+  verify: flagSpec(["--json"], ["--dir", "--head", "--repo", "--min"]),
+  record: flagSpec(["--json"], ["--dir", "--head", "--repo"]),
+}
+
+const CMD_FLAGS: Record<string, FlagSpec> = {
+  version: flagSpec(["--json"], []),
+  "--version": flagSpec(["--json"], []),
+  status: flagSpec(["--json"], ["--journal"]),
+  tick: flagSpec(["--dry-run", "--json"], ["--journal", "--state-dir", "--now", "--repo"]),
+  "acp-serve": flagSpec([], ["--state-dir", "--log-dir", "--journal-dir", "--journal", "--config", "--poll-interval"]),
+  check: flagSpec(["--full", "--dry-run", "--json"], ["--proof", "--repo"]),
+  score: flagSpec(["--json"], ["--day", "--journal", "--now", "--sessions"]),
+  improve: flagSpec(["--daily", "--dry-run", "--json"], ["--day", "--journal", "--sessions", "--min-outliers"]),
+  probe: flagSpec(["--json"], []),
+  install: flagSpec(["--dry-run", "--verify", "--json"], ["--home", "--checkout", "--interval"]),
+}
+
+function parseArgs(args: ReadonlyArray<string>, spec: FlagSpec): { vals: Record<string, string>; bools: Set<string>; pos: Array<string>; error?: string } {
   const vals: Record<string, string> = {}, bools = new Set<string>(), pos: Array<string> = []
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!
-    if (BOOL_FLAGS.has(a)) { bools.add(a); continue }
+    if (spec.bools.has(a)) { bools.add(a); continue }
     if (a.startsWith("--") && a.includes("=")) {
       const eq = a.indexOf("="), flag = a.slice(0, eq), val = a.slice(eq + 1)
-      if (!VALUE_FLAGS.has(flag) || !val) return { vals, bools, pos, error: `Invalid flag: ${a}` }
+      if (!spec.vals.has(flag) || !val) return { vals, bools, pos, error: `Invalid flag: ${a}` }
       vals[flag] = val
-    } else if (VALUE_FLAGS.has(a)) {
+    } else if (spec.vals.has(a)) {
       const next = args[++i]
       if (!next || next.startsWith("-")) return { vals, bools, pos, error: `Missing value for ${a}` }
       vals[a] = next
-    } else if (a.startsWith("-")) return { vals, bools, pos, error: `Unknown flag: ${a}` }
+    } else if (a.startsWith("-")) return { vals, bools, pos, error: `Unknown or unsupported flag: ${a}` }
     else pos.push(a)
   }
   return { vals, bools, pos }
@@ -66,13 +80,13 @@ const helpText = () => [
   "coord (coordinator CLI)", "Usage:",
   "  coord version [--json]",
   "  coord status [--journal <p>] [--json]",
-  "  coord tick [--dry-run] [--json] [--journal <p>] [--now <ms>]",
-  "  coord acp-serve [--state-dir <p>] [--log-dir <p>] [--journal-dir <p>] [--config <p>] [--poll-interval <ms>]",
+  "  coord tick [--dry-run] [--json] [--journal <p>] [--state-dir <p>] [--repo <owner/repo>] [--now <ms>]",
+  "  coord acp-serve [--state-dir <p>] [--log-dir <p>] [--journal-dir <p>] [--journal <p>] [--config <p>] [--poll-interval <ms>]",
   "  coord check [--full] [--dry-run] [--proof <p>] [--repo <p>] [--json]",
   "  coord score [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--sessions <dir>] [--json]",
-  "  coord improve [--daily] [--day YYYY-MM-DD] [--journal <p>] [--sessions <dir>] [--min-outliers <n>] [--json] [<path>...]",
+  "  coord improve [--daily] [--dry-run] [--day YYYY-MM-DD] [--journal <p>] [--sessions <dir>] [--min-outliers <n>] [--json] [<path>...]",
   "  coord probe [--json]",
-  "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--json]",
+  "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--interval <s>] [--json]",
   "  coord ticket <list|open|close> ...",
   "  coord ui-evidence <record|verify> --dir <p> --head <sha> [--repo <owner/repo>] [--min <n>] [--json]"
 ].join("\n")
@@ -85,8 +99,10 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     if (cmd === "ticket") return yield* Effect.promise(() => runTicketCli(rest))
 
     if (cmd === "ui-evidence") {
-      const [sub, ...sr] = rest, p = parseArgs(sr)
-      if (p.error) return { code: 1, stderr: `coord ui-evidence: ${p.error}` }
+      const [sub, ...sr] = rest, uiSpec = sub ? UI_EVIDENCE_FLAGS[sub] : undefined
+      if (!uiSpec) return { code: 1, stderr: "coord ui-evidence: expected <record|verify>" }
+      const p = parseArgs(sr, uiSpec)
+      if (p.error) return { code: 1, stderr: `coord ui-evidence ${sub}: ${p.error}` }
       const json = p.bools.has("--json"), dir = p.vals["--dir"], head = p.vals["--head"], repo = p.vals["--repo"]
       if (sub === "verify") {
         if (!dir || !head) return { code: 1, stderr: "coord ui-evidence verify: --dir and --head are required" }
@@ -94,17 +110,16 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         const res = verifyUiManifest(dir, { expectedHead: head, expectedRepo: repo, minScreenshots: Number.isInteger(minN) && minN > 0 ? minN : 1 })
         return { code: res.ok ? 0 : 1, stdout: json ? JSON.stringify(res, null, 2) : res.ok ? "OK" : `FAIL: ${res.errors.join("; ")}` }
       }
-      if (sub === "record") {
-        if (!dir || !head || !repo || p.pos.length === 0) return { code: 1, stderr: "coord ui-evidence record: --dir, --repo, --head, and <path,viewport,route> entries are required" }
-        try {
-          const m = recordUiManifest(dir, { repo, head, entries: p.pos.map((e) => { const [rel = "", vp = "", rt = ""] = e.split(",", 3); return [rel, vp, rt] as const }) })
-          return { code: 0, stdout: json ? JSON.stringify(m, null, 2) : `recorded ${m.screenshots.length} screenshot(s)` }
-        } catch (err) { return { code: 1, stderr: `coord ui-evidence record: ${errStr(err)}` } }
-      }
-      return { code: 1, stderr: "coord ui-evidence: expected <record|verify>" }
+      if (!dir || !head || !repo || p.pos.length === 0) return { code: 1, stderr: "coord ui-evidence record: --dir, --repo, --head, and <path,viewport,route> entries are required" }
+      try {
+        const m = recordUiManifest(dir, { repo, head, entries: p.pos.map((e) => { const [rel = "", vp = "", rt = ""] = e.split(",", 3); return [rel, vp, rt] as const }) })
+        return { code: 0, stdout: json ? JSON.stringify(m, null, 2) : `recorded ${m.screenshots.length} screenshot(s)` }
+      } catch (err) { return { code: 1, stderr: `coord ui-evidence record: ${errStr(err)}` } }
     }
 
-    const p = parseArgs(rest), json = p.bools.has("--json"), dryRun = p.bools.has("--dry-run")
+    const spec = CMD_FLAGS[cmd]
+    if (!spec) return { code: 1, stderr: `coord: unknown command ${cmd}` }
+    const p = parseArgs(rest, spec), json = p.bools.has("--json"), dryRun = p.bools.has("--dry-run")
     if (p.error) return { code: 1, stderr: `coord ${cmd}: ${p.error}` }
 
     if (cmd === "version" || cmd === "--version") {
@@ -132,7 +147,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       if (pPoll.err) return { code: 1, stderr: `coord acp-serve: ${pPoll.err}` }
       try {
         const res = yield* Effect.promise(() => serveAcpSupervisor({
-          stateDir: p.vals["--state-dir"], logDir: p.vals["--log-dir"], journalDir: p.vals["--journal-dir"],
+          stateDir: p.vals["--state-dir"], logDir: p.vals["--log-dir"], journalDir: p.vals["--journal-dir"] ?? p.vals["--journal"],
           configPath: p.vals["--config"] ?? DEFAULT_ACP_CONFIG_PATH, pollIntervalMs: pPoll.val,
           workspaceHooks: { prepare: prepareAcpWorktree, deliver: deliverAcpWorktree, cleanup: cleanupAcpWorktree },
           isolateCommand: (argv, cwd, job) => {
