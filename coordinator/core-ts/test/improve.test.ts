@@ -234,6 +234,23 @@ describe("diffTickDecisions", () => {
 })
 
 describe("CLI smoke tests via runCli", () => {
+  test("known subcommands show usage with --help and -h", async () => {
+    const { runCli } = await import("../src/cli")
+    const commands = ["tick", "score", "status", "check", "improve", "watchdog", "replay", "probe", "init", "install", "acp-serve", "version", "ui-evidence"]
+    for (const command of commands) {
+      for (const flag of ["--help", "-h"]) {
+        const help = await Effect.runPromise(runCli([command, flag]))
+        expect(help.code).toBe(0)
+        expect(help.stdout).toContain("Usage:")
+        expect(help.stdout).toContain(`  coord ${command} `)
+        if (command === "score") expect(help.stdout).toMatch(/^  coord score .*\[--gh\]/m)
+      }
+    }
+    const unknown = await Effect.runPromise(runCli(["nonexistent", "--help"]))
+    expect(unknown.code).toBe(1)
+    expect(unknown.stderr).toContain("unknown command")
+  })
+
   test("version, check --dry-run, score, improve --dry-run, and install --dry-run", async () => {
     const { runCli } = await import("../src/cli")
     const ver = await Effect.runPromise(runCli(["version", "--json"]))
