@@ -4,8 +4,8 @@ import os from "node:os"
 import path from "node:path"
 import { Cause, Effect, Exit } from "effect"
 import { recordUiManifest, runCheckSuite, verifyUiManifest } from "./gate"
-import { collectGitReverts, parseSinceWindowMs, planSelfHeal, scoreWindow } from "./improve"
-import { installCoordinator, prewarmHostCheck, type PrewarmHostCheckOptions, type PrewarmHostCheckResult, replayJournalWindow, runTicketCli, runTick, runWatchdog } from "./loop"
+import { collectGhPrOutcomes, collectGitReverts, parseSinceWindowMs, planSelfHeal, scoreWindow } from "./improve"
+import { installCoordinator, loadTicketRepos, prewarmHostCheck, type PrewarmHostCheckOptions, type PrewarmHostCheckResult, replayJournalWindow, runTicketCli, runTick, runWatchdog } from "./loop"
 import {
   DEFAULT_ACP_CONFIG_PATH, DEFAULT_SCRATCH_ROOT, DEFAULT_WRAPPER_PATH, buildIsolatedCommand,
   checkHostIsolation, cleanupAcpWorktree, deliverAcpWorktree, isGateJob, killAgentPid, prepareAcpWorktree,
@@ -24,7 +24,7 @@ const CMD_FLAGS: Record<string, FlagSpec> = {
   tick: flagSpec(["--dry-run", "--json"], ["--journal", "--state-dir", "--now", "--repo"]),
   "acp-serve": flagSpec([], ["--state-dir", "--log-dir", "--journal-dir", "--journal", "--config", "--poll-interval"]),
   check: flagSpec(["--full", "--dry-run", "--json"], ["--proof", "--repo"]),
-  score: flagSpec(["--json"], ["--since", "--day", "--journal", "--now", "--repo"]),
+  score: flagSpec(["--json", "--gh"], ["--since", "--day", "--journal", "--now", "--repo"]),
   improve: flagSpec(["--daily", "--dry-run", "--json"], ["--since", "--day", "--journal", "--now", "--repo"]),
   watchdog: flagSpec(["--dry-run", "--json"], ["--home", "--journal", "--now", "--max-stale-ms"]),
   replay: flagSpec(["--json"], ["--days", "--journal", "--now"]),
@@ -158,9 +158,14 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       const nowMs = pNow.val ?? Date.now(), journalDir = p.vals["--journal"] ?? DEFAULT_JOURNAL_DIR, repoRoot = resolveRepoRoot()
       const since = p.vals["--since"] ?? (cmd === "improve" && p.bools.has("--daily") ? "1d" : "14d"), day = p.vals["--day"]
       try {
-        const sinceIso = new Date(day ? Date.parse(`${day}T00:00:00Z`) : parseSinceWindowMs(since, nowMs)).toISOString()
-        const [jr, gitReverts] = yield* Effect.promise(() => Promise.all([readJournal(journalDir), collectGitReverts(repoRoot, sinceIso, p.vals["--repo"]).catch(() => [])]))
-        const score = scoreWindow(jr.events, { ...(day ? { day } : { since }), nowMs, gitReverts })
+        const sinceMs = day ? Date.parse(`${day}T00:00:00Z`) : parseSinceWindowMs(since, nowMs), sinceIso = new Date(sinceMs).toISOString()
+        const ghRepos = cmd === "score" && p.bools.has("--gh") ? (p.vals["--repo"] ? [p.vals["--repo"]] : loadTicketRepos(repoRoot).repos.map((r) => r.repo)) : []
+        const [jr, gitReverts, prOutcomes] = yield* Effect.promise(() => Promise.all([
+          readJournal(journalDir),
+          collectGitReverts(repoRoot, sinceIso, p.vals["--repo"]).catch(() => []),
+          ghRepos.length > 0 ? Promise.all(ghRepos.map((r) => collectGhPrOutcomes(r, sinceMs).catch(() => []))).then((xs) => xs.flat()) : Promise.resolve(undefined),
+        ]))
+        const score = scoreWindow(jr.events, { ...(day ? { day } : { since }), nowMs, gitReverts, ...(prOutcomes ? { prOutcomes } : {}) })
         if (cmd === "score") return { code: 0, stdout: json ? JSON.stringify(score, null, 2) : `score ${score.since}: escaped=${score.escaped_defects.count} gate=${score.gate_calibration.agree}/${score.gate_calibration.labeled} (${score.gate_calibration.status}) zero_touch=${score.zero_touch.zero_touch_merges}/${score.zero_touch.admitted_tickets} stuck=${score.stuck_leases} violations=${score.invariant_violations}` }
         const targetRepo = p.vals["--repo"] ?? "shyamsivakumar/mac-ops", violations = checkInvariants(foldState(jr.events, nowMs), { nowMs }).violations
         let openTickets: Array<{ title: string; labels?: ReadonlyArray<string> }> = []

@@ -886,13 +886,16 @@ describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kerne
       v: 2, ts, event: "run_ended", actor: "acp", repo: "o/r", ticket, runner, model, kind: "build", data: { outcome: "failed", reason: "OAuth rate limit 429" },
     })
 
+    // Default decideTick admits via codex (uid=502 safe builder)
+    expect(decideTick(foldState([], t0), { nowMs: t0, headroomOk: true, issues }).find((a) => a.kind === "admit_build")?.runner).toBe("codex")
+
     // 3 anthropic failures within 30m -> skips claude and admits via codex
     const sAnthropicTripped = foldState([
       authFail(t0, 10, "claude", "claude-opus"),
       authFail(t0 + 1000, 11, "claude", "claude-opus"),
       authFail(t0 + 2000, 12, "claude", "claude-opus"),
     ], t0 + 3000)
-    const pickCodex = decideTick(sAnthropicTripped, { nowMs: t0 + 3000, headroomOk: true, issues })
+    const pickCodex = decideTick(sAnthropicTripped, { nowMs: t0 + 3000, headroomOk: true, issues }, { runners: ["claude", "codex"] })
     expect(pickCodex.find((a) => a.kind === "admit_build")?.runner).toBe("codex")
 
     // Both anthropic and openai tripped -> opens 1 deduplicated vendor_circuit_open decision
@@ -901,7 +904,7 @@ describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kerne
       authFail(t0 + 5000, 14, "codex", "gpt-6.2-sol"),
       authFail(t0 + 6000, 15, "codex", "gpt-6.2-sol"),
     ], t0 + 7000)
-    const bothOut = decideTick(sBothTripped, { nowMs: t0 + 7000, headroomOk: true, issues })
+    const bothOut = decideTick(sBothTripped, { nowMs: t0 + 7000, headroomOk: true, issues }, { runners: ["claude", "codex"] })
     expect(bothOut).toEqual([{ kind: "open_decision", target: "vendor_circuit_open", detail: "vendor_circuit_open" }])
 
     // Invariant violation halts and admits nothing
@@ -961,6 +964,17 @@ describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kerne
     await appendEvents(jDir, [{ v: 2, ts: 1_700_000_200 * 1000, event: "tick_ended", actor: "tick" }])
     const healthy = await runWatchdog({ home, journalDir: jDir, nowMs: 1_700_000_200 * 1000 + 700_000, reloadLaunchd: false })
     expect(healthy.action).toBe("healthy")
+
+    // Idle live runTick emits throttled tick_ended heartbeat every 5m so watchdog stays healthy
+    const jIdle = path.join(home, ".local", "state", "coordinator", "journal-idle"), sIdle = makeTmp("idle-s-")
+    const rIdle1 = await runTick({ journalDir: jIdle, stateDir: sIdle, repoRoot: checkout, nowMs: 1_700_000_200 * 1000 + 10_000, maxLoad: 10_000, issues: [] })
+    expect(rIdle1.emitted.map((e) => e.event)).toEqual(["tick_ended"])
+    const rIdle2 = await runTick({ journalDir: jIdle, stateDir: sIdle, repoRoot: checkout, nowMs: 1_700_000_200 * 1000 + 120_000, maxLoad: 10_000, issues: [] })
+    expect(rIdle2.emitted).toEqual([])
+    const rIdle3 = await runTick({ journalDir: jIdle, stateDir: sIdle, repoRoot: checkout, nowMs: 1_700_000_200 * 1000 + 310_000, maxLoad: 10_000, issues: [] })
+    expect(rIdle3.emitted.map((e) => e.event)).toEqual(["tick_ended"])
+    const wdIdle = await runWatchdog({ home, journalDir: jIdle, nowMs: 1_700_000_200 * 1000 + 700_000, reloadLaunchd: false })
+    expect(wdIdle.action).toBe("healthy")
   })
 
   test("kernel-path guard and quote grounding: mac-ops diff touching finding_rules.json or state.ts opens decision_opened", async () => {

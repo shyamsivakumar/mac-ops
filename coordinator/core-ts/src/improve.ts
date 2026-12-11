@@ -39,7 +39,7 @@ export function parseSinceWindowMs(since: string, nowMs: number = Date.now()): n
 
 /** Collect revert and caused-by commits from git history since an ISO date/spec; returns [] outside a git repo. */
 export async function collectGitReverts(repoRoot: string, sinceIso: string, repo?: string): Promise<Array<GitRevertRef>> {
-  const res = await execCmd(["git", "-C", repoRoot, "log", `--since=${sinceIso}`, "--grep=Revert\\|caused-by", "--format=%H%x09%ct%x09%s"])
+  const res = await execCmd(["git", "-C", repoRoot, "log", `--since=${sinceIso}`, "--grep=^Revert \\|caused-by:", "--format=%H%x09%ct%x09%s"])
   if (res.code !== 0) return []
   const resolvedRepo = repo ?? path.basename(path.resolve(repoRoot)), out: Array<GitRevertRef> = []
   for (const line of splitLines(res.stdout)) {
@@ -48,10 +48,33 @@ export async function collectGitReverts(repoRoot: string, sinceIso: string, repo
     const ct = Number(ctStr), subj = subjParts.join("\t")
     if (!Number.isFinite(ct)) continue
     const prM = /\(#(\d+)\)\s*$/.exec(subj) ?? /#(\d+)/.exec(subj)
-    const kind: GitRevertRef["kind"] = /caused-by/i.test(subj) || !/\brevert\b/i.test(subj) ? "caused_by" : "revert"
+    const kind: GitRevertRef["kind"] = /caused-by:/i.test(subj) || !/^revert\b/i.test(subj) ? "caused_by" : "revert"
     out.push({ repo: resolvedRepo, pr: prM ? Number(prM[1]) : null, head, ts: ct * 1000, kind, ref: head })
   }
   return out
+}
+
+/** Parse `gh pr list --json number,state,mergedAt,closedAt,title,body` output into PrOutcome rows. */
+export function parseGhPrOutcomes(rawJson: string, repo: string, sinceMs = 0): Array<PrOutcome> {
+  let rows: unknown; try { rows = JSON.parse(rawJson) } catch { return [] }
+  if (!Array.isArray(rows)) return []
+  const out: Array<PrOutcome> = []
+  for (const r of rows) {
+    if (!isRecord(r) || typeof r.number !== "number") continue
+    const state = String(r.state ?? "").toUpperCase(), tsRaw = sOpt(r.mergedAt) ?? sOpt(r.closedAt), closedAt = tsRaw ? Date.parse(tsRaw) : undefined
+    if (closedAt !== undefined && Number.isFinite(closedAt) && closedAt < sinceMs) continue
+    if (state === "MERGED") {
+      const partial = /\bpartial\s*:\s*yes\b|\bdeclared partial\b/i.test(`${String(r.title ?? "")}\n${String(r.body ?? "")}`)
+      out.push({ repo, pr: r.number, outcome: partial ? "merged_declared_partial" : "merged", ...(closedAt !== undefined && Number.isFinite(closedAt) ? { closedAt } : {}) })
+    } else if (state === "CLOSED") out.push({ repo, pr: r.number, outcome: "closed", ...(closedAt !== undefined && Number.isFinite(closedAt) ? { closedAt } : {}) })
+  }
+  return out
+}
+
+/** Collect closed/merged GitHub PR outcomes for gate calibration via `gh`. */
+export async function collectGhPrOutcomes(repo: string, sinceMs: number, execFn: typeof execCmd = execCmd): Promise<Array<PrOutcome>> {
+  const res = await execFn(["gh", "pr", "list", "-R", repo, "--state", "all", "--limit", "100", "--json", "number,state,mergedAt,closedAt,title,body"])
+  return res.code === 0 ? parseGhPrOutcomes(res.stdout, repo, sinceMs) : []
 }
 
 type MutableCalib = { -readonly [K in keyof GateCalibCounts]: GateCalibCounts[K] }

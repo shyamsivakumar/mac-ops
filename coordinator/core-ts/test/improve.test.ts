@@ -4,9 +4,11 @@ import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
 import {
+  collectGhPrOutcomes,
   collectGitReverts,
   diffTickDecisions,
   type GitRevertRef,
+  parseGhPrOutcomes,
   parseSinceWindowMs,
   planSelfHeal,
   type PrOutcome,
@@ -183,12 +185,32 @@ describe("collectGitReverts", () => {
     await execCmd(["git", "-C", repoDir, "commit", "-am", 'Revert "bad change" (#12)'])
     writeFileSync(path.join(repoDir, "a.txt"), "3\n")
     await execCmd(["git", "-C", repoDir, "commit", "-am", "fix: follow-up (#14)\n\ncaused-by: #12"])
+    writeFileSync(path.join(repoDir, "a.txt"), "4\n")
+    await execCmd(["git", "-C", repoDir, "commit", "-am", "chore: polish collectGitReverts caused-by matcher (#15)"])
 
     const refs = await collectGitReverts(repoDir, "2020-01-01T00:00:00Z", "o/r")
     expect(refs).toHaveLength(2)
     expect(refs.find((r) => r.pr === 12)?.kind).toBe("revert")
     expect(refs.find((r) => r.pr === 14)?.kind).toBe("caused_by")
+    expect(refs.some((r) => r.pr === 15)).toBe(false)
     expect(refs.every((r) => r.repo === "o/r" && r.head === r.ref && r.ts > 0)).toBe(true)
+  })
+
+  test("parseGhPrOutcomes and collectGhPrOutcomes classify merged, declared-partial, and closed PRs", async () => {
+    const raw = JSON.stringify([
+      { number: 1, state: "MERGED", mergedAt: "2026-12-10T10:00:00Z", title: "Normal", body: "" },
+      { number: 2, state: "MERGED", mergedAt: "2026-12-10T11:00:00Z", title: "Docs", body: "Partial: yes" },
+      { number: 3, state: "CLOSED", closedAt: "2026-12-10T12:00:00Z", title: "Aborted", body: "" },
+      { number: 4, state: "MERGED", mergedAt: "2026-11-01T00:00:00Z", title: "Too old", body: "" },
+    ])
+    const parsed = parseGhPrOutcomes(raw, "o/r", Date.parse("2026-12-01T00:00:00Z"))
+    expect(parsed.map((p) => [p.pr, p.outcome])).toEqual([
+      [1, "merged"],
+      [2, "merged_declared_partial"],
+      [3, "closed"],
+    ])
+    const fetched = await collectGhPrOutcomes("o/r", 0, async () => ({ code: 0, stdout: raw, stderr: "" }))
+    expect(fetched).toHaveLength(4)
   })
 })
 

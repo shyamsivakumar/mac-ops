@@ -277,7 +277,7 @@ export function decideTick(state: FoldedState, obs: TickObservation, cfg?: Decid
   if (!inv.ok) { actions.push({ kind: "halt_invariant", target: "coordinator", detail: inv.violations.map((v) => v.key).join(",") }); for (const v of inv.violations) pushDecision(v.key, `invariant_violation:${v.detail}`); return actions }
   const expiredTargets = new Set<string>()
   for (const l of state.leases.values()) if (l.expiresAt <= obs.nowMs) { const tk = l.repo && l.ticket != null ? `${l.repo}#${l.ticket}` : l.target; expiredTargets.add(tk); actions.push({ kind: "expire_lease", target: l.target, owner: l.owner, detail: tk, ...(l.repo ? { repo: l.repo } : {}), ...(l.ticket != null ? { ticket: l.ticket } : {}) }) }
-  const maxConcurrent = cfg?.maxConcurrent ?? 2, maxAttempts = cfg?.maxAttempts ?? 3, runners = cfg?.runners ?? ["claude", "codex"]
+  const maxConcurrent = cfg?.maxConcurrent ?? 2, maxAttempts = cfg?.maxAttempts ?? 3, runners = cfg?.runners ?? ["codex"]
   const issueByTarget = new Map<string, TicketIssue>(); for (const i of obs.issues) issueByTarget.set(`${i.repo}#${i.number}`, i)
   let activeCount = 0, activeSelf = 0
   for (const l of state.leases.values()) {
@@ -446,7 +446,8 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
   const actions = decideTick(state, obs, { maxConcurrent, maxAttempts: opts.maxAttempts, runners: opts.runners })
   const res = await executeTick(state, actions, obs, { opts, gh, repoRoot, stateDir, repoCfgMap, issueMap, leaseTtlMs, journalEvents: jr.events, maxConcurrent })
   res.notes.unshift(...notes)
-  if (!dryRun && res.emitted.length > 0) {
+  const lastTickEnd = jr.events.reduce((mx, e) => (e.event === "tick_ended" ? Math.max(mx, toMs(e.ts)) : mx), -Infinity)
+  if (!dryRun && (res.emitted.length > 0 || nowMs - lastTickEnd >= 300_000)) {
     res.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "tick_ended", actor: "tick", data: { admitted: res.admitted.length, completed: res.completed.length, decisions: res.decisionsOpened.length } })
     await appendEvents(journalDir, res.emitted, nowMs)
   }
