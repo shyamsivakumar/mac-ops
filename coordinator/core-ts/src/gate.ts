@@ -24,6 +24,7 @@ export function buildBlindGatePrompt(input: BlindGateInput): string {
   return [
     `Blind review for ${target} at exact head ${input.head}.`,
     "Judge strictly from the quoted acceptance criteria, git diff, and verbatim host check output below. Cite verbatim quotes for every finding.",
+    'Grounding rule: every backticked or double-quoted span inside findings[].text is verified verbatim against ## Git Diff and ## Host Check; never abbreviate quotes with "..." or wrap hypothetical commands/identifiers in backticks or quotes. If VERDICT is PASS with no blocking issues, emit "findings":[].',
     "", "## Acceptance Criteria", input.acceptanceCriteria.trim() || "(none provided)",
     "", "## Git Diff", "```diff", boundText(input.diff.trimEnd(), 60_000, "head"), "```",
     "", `## Host Check (${input.checkCommand}, exit ${input.checkExitCode})`, "```text", boundText(input.checkOutput.trimEnd(), 16_000, "tail"), "```",

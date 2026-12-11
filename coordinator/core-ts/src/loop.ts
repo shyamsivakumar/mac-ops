@@ -408,21 +408,27 @@ export async function executeTick(
     const { diff } = await (opts.extractDiff ?? defaultExtractDiff)(run), chk = await (opts.runHostCheck ?? ((w, r) => defaultHostCheck(w, r, run.repo, opts.selfRepo)))(run.worktree, repoRoot)
     await dispatchGate({ repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, base: run.base ?? "main", branch: `coord/t-${run.ticket}`, checkout: repoCfgMap.get(run.repo)?.checkout ?? run.worktree, builderRunner: run.runner, builderModel: run.model ?? null, builderThread: run.thread ?? null, acceptanceCriteria: run.acceptanceCriteria ?? "", diff, chk, worktreeForCleanup: run.worktree })
   }
+  const ensureIssue = async (repo: string, ticket: number) => {
+    const k = `${repo}#${ticket}`; if (issueMap.has(k) || dryRun) return issueMap.get(k)
+    const r = await gh(["issue", "view", String(ticket), "-R", repo, "--json", "number,title,body,labels,url"])
+    if (r.code === 0) try { const raw: unknown = JSON.parse(r.stdout); if (isRecord(raw)) { const iss: TicketIssue = { repo, number: Number(raw.number ?? ticket), title: String(raw.title ?? ""), body: String(raw.body ?? ""), labels: Array.isArray(raw.labels) ? raw.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : String(l))) : [], url: sOpt(raw.url) }; issueMap.set(k, iss); return iss } } catch {}
+    return undefined
+  }
   for (const a of actions) {
     if (a.kind === "run_gate" && a.repo && a.ticket != null && a.detail) {
       const bEv = state.completedBuilders.get(`${a.repo}#${a.ticket}@${a.detail}`); if (!bEv) continue
       const bd = isRecord(bEv.data) ? bEv.data : {}, branch = sOpt(bd.branch) ?? `coord/t-${a.ticket}`, base = sOpt(bd.base) ?? "main", checkout = sOpt(bd.checkout) ?? repoCfgMap.get(a.repo)?.checkout ?? (opts.extractDiff && opts.runHostCheck ? "" : resolveRepoCheckout(a.repo))
       const builderRunner = sOpt(bEv.runner) ?? sOpt(bd.runner) ?? "claude", builderModel = sOpt(bEv.model) ?? sOpt(bd.model)
-      const [{ diff, chk }, pr] = await Promise.all([extractLiveDiffAndCheck(opts, { repo: a.repo, ticket: a.ticket, pr: bEv.pr ?? null, head: a.detail, base, checkout, runner: builderRunner, model: builderModel }, repoRoot, stateDir), ensureOpenPr(gh, a.repo, a.ticket, base, branch, bEv.pr ?? null, dryRun)])
-      await dispatchGate({ repo: a.repo, ticket: a.ticket, pr, head: a.detail, base, branch, checkout, builderRunner, builderModel, builderThread: bEv.thread ?? null, acceptanceCriteria: issueMap.get(a.target)?.body ?? "", diff, chk })
+      const [{ diff, chk }, pr, iss] = await Promise.all([extractLiveDiffAndCheck(opts, { repo: a.repo, ticket: a.ticket, pr: bEv.pr ?? null, head: a.detail, base, checkout, runner: builderRunner, model: builderModel }, repoRoot, stateDir), ensureOpenPr(gh, a.repo, a.ticket, base, branch, bEv.pr ?? null, dryRun), ensureIssue(a.repo, a.ticket)])
+      await dispatchGate({ repo: a.repo, ticket: a.ticket, pr, head: a.detail, base, branch, checkout, builderRunner, builderModel, builderThread: bEv.thread ?? null, acceptanceCriteria: iss?.body ?? "", diff, chk })
     } else if (a.kind === "merge_pr" && a.repo && a.ticket != null && a.detail) {
       const vEv = state.unhandledVerdicts.get(`${a.repo}#${a.ticket}@${a.detail}`); if (!vEv) continue
       const vd = isRecord(vEv.data) ? vEv.data : {}; let bRun: CoordEvent | undefined
       for (const r of state.runs.values()) if (r.repo === a.repo && r.ticket === a.ticket && (r.kind === "build" || r.kind === "fix") && (!bRun || r.head === a.detail || (!bRun.head && r.ts >= bRun.ts))) bRun = r
       const bd = isRecord(bRun?.data) ? bRun.data : {}, builderRunner = sOpt(bRun?.runner) ?? sOpt(bd.runner) ?? "claude", builderVendor = sOpt(vd.builderVendor) ?? runnerVendor(builderRunner, bRun?.model ?? sOpt(bd.model))
-      const reviewerModel = sOpt(vEv.model) ?? sOpt(vd.reviewerModel), reply = typeof vd.reply === "string" ? vd.reply : "", prompt = await readFile(gatePromptPath(stateDir, a.repo, a.ticket, a.detail), "utf8").catch(() => "")
-      const ev = evaluateGateReply({ reply, prompt, head: a.detail, builderVendor, builderThread: bRun?.thread ?? null, reviewerModel, thread: vEv.thread ?? null, uiVisual: Boolean(repoCfgMap.get(a.repo)?.uiVisualGate && issueMap.get(a.target)?.labels.includes("type:ui")) })
-      await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo: a.repo, ticket: a.ticket, pr: vEv.pr ?? bRun?.pr ?? null, head: a.detail, base: sOpt(vd.base) ?? sOpt(bd.base) ?? "main", branch: sOpt(vd.branch) ?? sOpt(bd.branch) ?? `coord/t-${a.ticket}`, checkout: sOpt(vd.checkout) ?? sOpt(bd.checkout) ?? repoCfgMap.get(a.repo)?.checkout ?? "", builderRunner, builderVendor, gateVendor: runnerVendor(vEv.runner, reviewerModel), acceptanceCriteria: issueMap.get(a.target)?.body ?? "", decisionVerdict: ev.verdict, repairFindings: reply || sOpt(vd.reason) || ev.repairFindings, journalEvents, emitted, completed, decisionsOpened, notes })
+      const reviewerModel = sOpt(vEv.model) ?? sOpt(vd.reviewerModel), reply = typeof vd.reply === "string" ? vd.reply : "", [prompt, iss] = await Promise.all([readFile(gatePromptPath(stateDir, a.repo, a.ticket, a.detail), "utf8").catch(() => ""), ensureIssue(a.repo, a.ticket)])
+      const ev = evaluateGateReply({ reply, prompt, head: a.detail, builderVendor, builderThread: bRun?.thread ?? null, reviewerModel, thread: vEv.thread ?? null, uiVisual: Boolean(repoCfgMap.get(a.repo)?.uiVisualGate && iss?.labels.includes("type:ui")) })
+      await resolveGateDecision({ opts, state, gh, repoRoot, stateDir, nowMs, nowSec, repo: a.repo, ticket: a.ticket, pr: vEv.pr ?? bRun?.pr ?? null, head: a.detail, base: sOpt(vd.base) ?? sOpt(bd.base) ?? "main", branch: sOpt(vd.branch) ?? sOpt(bd.branch) ?? `coord/t-${a.ticket}`, checkout: sOpt(vd.checkout) ?? sOpt(bd.checkout) ?? repoCfgMap.get(a.repo)?.checkout ?? "", builderRunner, builderVendor, gateVendor: runnerVendor(vEv.runner, reviewerModel), acceptanceCriteria: iss?.body ?? "", decisionVerdict: ev.verdict, repairFindings: reply || sOpt(vd.reason) || ev.repairFindings, journalEvents, emitted, completed, decisionsOpened, notes })
     }
   }
   return { ok: true, expired: expEvents.length, admitted, completed, emitted, decisionsOpened, notes }

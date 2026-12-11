@@ -1479,4 +1479,42 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     const acts = decideTick(s2, { nowMs: t0 + 3000, headroomOk: true, issues: [{ repo: "o/r", number: 12, title: "T", body: "B", labels: ["stage:todo"] }] })
     expect(acts.map((a) => `${a.kind}:${a.target}`)).toEqual(["admit_build:o/r#12"])
   })
+
+  test("runTick under headroomOk=false fetches issue criteria and type:ui label via gh issue view for stage-3 gate", async () => {
+    const repoRoot = makeTmp("hd-r-"), jDir = makeTmp("hd-j-"), sDir = makeTmp("hd-s-")
+    mkdirSync(path.join(repoRoot, "coordinator", "config"), { recursive: true })
+    writeFileSync(path.join(repoRoot, "coordinator", "config", "tickets.json"), JSON.stringify({
+      maxLiveThreads: 2,
+      repos: { "o/web": { uiVisualGate: true, checkout: "/tmp/co" } },
+    }))
+    await appendEvents(jDir, [
+      { v: JOURNAL_SCHEMA_VERSION, ts: 1_700_000_090_000, event: "run_started", actor: "tick", repo: "o/web", ticket: 44, pr: 44, runner: "codex", model: "gpt-6.2-sol", thread: "t-b", attempt: "build:o/web#44:1", kind: "build" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: 1_700_000_095_000, event: "run_ended", actor: "acp-supervisor", repo: "o/web", ticket: 44, pr: 44, head: HEAD_A, runner: "codex", model: "gpt-6.2-sol", thread: "t-b", attempt: "build:o/web#44:1", kind: "build", data: { outcome: "finished", branch: "coord/t-44", base: "main", checkout: "/tmp/co", runner: "codex", model: "gpt-6.2-sol" } },
+    ])
+    let seenPrompt = ""
+    const res = await runTick({
+      journalDir: jDir,
+      stateDir: sDir,
+      repoRoot,
+      nowMs: 1_700_000_100_000,
+      maxLoad: 0,
+      gh: async (args) => {
+        if (args[0] === "issue" && args[1] === "view") {
+          return { code: 0, stdout: JSON.stringify({ number: 44, title: "UI", body: "Must show verified badge", labels: [{ name: "stage:todo" }, { name: "type:ui" }], url: "https://example.com/44" }), stderr: "" }
+        }
+        return { code: 0, stdout: "[]", stderr: "" }
+      },
+      extractDiff: async () => ({ diff: "+<span>verified</span>\n" }),
+      runHostCheck: async () => ({ command: "coord check", exitCode: 0, output: "PASS" }),
+      runGateReviewer: async (req) => {
+        seenPrompt = req.prompt
+        return { reviewerModel: "claude-opus", thread: "t-g", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nUI_VISUAL: PASS ${HEAD_A}\nVERDICT: PASS` }
+      },
+      applyBundleAndMerge: async () => ({ ok: true }),
+    })
+    expect(seenPrompt).toContain("Must show verified badge")
+    expect(seenPrompt).not.toContain("(none provided)")
+    expect(seenPrompt).toContain(`UI_VISUAL: PASS|FAIL ${HEAD_A}`)
+    expect(res.completed).toEqual(["o/web#44"])
+  })
 })

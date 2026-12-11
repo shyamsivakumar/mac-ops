@@ -841,4 +841,21 @@ describe("adversarial fuzz tests: gate reply/grounding & agent rules cap", () =>
       expect(res.ok).toBe(expectedOk)
     }
   })
+
+  test("buildBlindGatePrompt documents quote-grounding rule and clean PASS findings", () => {
+    const prompt = buildBlindGatePrompt({
+      repo: "o/r",
+      ticket: 1,
+      pr: 2,
+      head: HEAD,
+      acceptanceCriteria: "AC",
+      diff: "+export const x = 1\n",
+      checkCommand: "coord check",
+      checkExitCode: 0,
+      checkOutput: "PASS",
+    })
+    expect(prompt).toContain("Grounding rule:")
+    expect(prompt).toContain('never abbreviate quotes with "..."')
+    expect(prompt).toContain('"findings":[]')
+  })
 })
