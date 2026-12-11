@@ -2,10 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SHYAM_USER="${SHYAM_USER:-shyamsivakumar}"
-SHYAM_HOME="/Users/${SHYAM_USER}"
-BUILDER_USER="agent-builder"
-BUILDER_HOME="/Users/agent-builder"
+HOST_USER="${HOST_USER:-${SUDO_USER:-$(id -un)}}"
+if [[ -z "$HOST_USER" || "$HOST_USER" == "root" ]]; then
+  echo "ERROR: HOST_USER resolved to '${HOST_USER:-empty}'; pass HOST_USER=<user>" >&2
+  exit 1
+fi
+HOST_HOME="${HOST_HOME:-$(dscl . -read "/Users/${HOST_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')}"
+HOST_HOME="${HOST_HOME:-/Users/${HOST_USER}}"
+BUILDER_USER="${BUILDER_USER:-agent-builder}"
+BUILDER_HOME="${BUILDER_HOME:-/Users/${BUILDER_USER}}"
 WRAPPER_SRC="${SCRIPT_DIR}/agent-builder-exec"
 WRAPPER_DST="/usr/local/libexec/agent-builder-exec"
 SUDOERS_DST="/etc/sudoers.d/agent-builder"
@@ -44,15 +49,15 @@ run_cmd() {
   fi
 }
 
-SHYAM_LOCKED_DIRS=(
-  "${SHYAM_HOME}/Code"
-  "${SHYAM_HOME}/.t3"
-  "${SHYAM_HOME}/.coordinator"
-  "${SHYAM_HOME}/.claude"
-  "${SHYAM_HOME}/.codex"
-  "${SHYAM_HOME}/.cursor"
-  "${SHYAM_HOME}/.pi"
-  "${SHYAM_HOME}/.config/gh"
+HOST_LOCKED_DIRS=(
+  "${HOST_HOME}/Code"
+  "${HOST_HOME}/.t3"
+  "${HOST_HOME}/.coordinator"
+  "${HOST_HOME}/.claude"
+  "${HOST_HOME}/.codex"
+  "${HOST_HOME}/.cursor"
+  "${HOST_HOME}/.pi"
+  "${HOST_HOME}/.config/gh"
 )
 
 BUILDER_DIRS=(
@@ -110,18 +115,18 @@ else
   done
 fi
 
-echo "==> Step 3: Lock ${SHYAM_USER} sensitive directories to 0700 (non-recursive)"
+echo "==> Step 3: Lock ${HOST_USER} sensitive directories to 0700 (non-recursive)"
 if [[ "$DRY_RUN" -eq 0 && ! -f "$MODE_BACKUP" ]]; then
   : > "$MODE_BACKUP"
   chmod 0600 "$MODE_BACKUP"
-  for d in "${SHYAM_LOCKED_DIRS[@]}"; do
+  for d in "${HOST_LOCKED_DIRS[@]}"; do
     if [[ -d "$d" ]]; then
       orig_mode="$(stat -f '%OLp' "$d")"
       printf '%s\t%s\n' "$orig_mode" "$d" >> "$MODE_BACKUP"
     fi
   done
 fi
-for d in "${SHYAM_LOCKED_DIRS[@]}"; do
+for d in "${HOST_LOCKED_DIRS[@]}"; do
   if [[ -d "$d" ]]; then
     run_cmd chmod 0700 "$d"
   else
@@ -130,7 +135,7 @@ for d in "${SHYAM_LOCKED_DIRS[@]}"; do
 done
 
 echo "==> Step 4: Copy read-only agy-acp, cursor-agent & agy; install claude-agent-acp and codex-acp"
-AGY_SRC="${SHYAM_HOME}/.local/opt/agy-acp/current"
+AGY_SRC="${HOST_HOME}/.local/opt/agy-acp/current"
 AGY_DST="${BUILDER_HOME}/.local/opt/agy-acp/current"
 if [[ -d "$AGY_SRC" ]]; then
   run_cmd mkdir -p "${BUILDER_HOME}/.local/opt/agy-acp"
@@ -142,7 +147,7 @@ else
   echo "Skipping agy-acp copy (not found at ${AGY_SRC})"
 fi
 
-CURSOR_AGENT_LINK="${SHYAM_HOME}/.local/bin/cursor-agent"
+CURSOR_AGENT_LINK="${HOST_HOME}/.local/bin/cursor-agent"
 if [[ -e "$CURSOR_AGENT_LINK" ]]; then
   CURSOR_AGENT_REAL="$(readlink -f "$CURSOR_AGENT_LINK")"
   CURSOR_AGENT_DIR="$(dirname "$CURSOR_AGENT_REAL")"
@@ -160,7 +165,7 @@ else
   echo "Skipping cursor-agent copy (not found at ${CURSOR_AGENT_LINK})"
 fi
 
-AGY_CLI_SRC="${SHYAM_HOME}/.local/bin/agy"
+AGY_CLI_SRC="${HOST_HOME}/.local/bin/agy"
 if [[ -f "$AGY_CLI_SRC" ]]; then
   run_cmd install -d -m 0755 -o root -g wheel "${BUILDER_HOME}/.local/opt/agy"
   run_cmd install -m 0755 -o root -g wheel "$AGY_CLI_SRC" "${BUILDER_HOME}/.local/opt/agy/agy"
@@ -171,7 +176,7 @@ else
 fi
 
 NPM_BIN=""
-for candidate in /opt/homebrew/bin/npm /usr/local/bin/npm "${SHYAM_HOME}/.local/bin/npm"; do
+for candidate in /opt/homebrew/bin/npm /usr/local/bin/npm "${HOST_HOME}/.local/bin/npm"; do
   if [[ -x "$candidate" ]]; then
     NPM_BIN="$candidate"
     break
@@ -205,7 +210,7 @@ run_cmd install -d -m 0755 -o root -g wheel /usr/local/libexec
 run_cmd install -m 0755 -o root -g wheel "$WRAPPER_SRC" "$WRAPPER_DST"
 
 echo "==> Step 6: Install and validate ${SUDOERS_DST} (0440 via visudo)"
-SUDOERS_RULE="${SHYAM_USER} ALL=(${BUILDER_USER}) NOPASSWD: ${WRAPPER_DST}"
+SUDOERS_RULE="${HOST_USER} ALL=(${BUILDER_USER}) NOPASSWD: ${WRAPPER_DST}"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] write '${SUDOERS_RULE}' -> ${SUDOERS_DST} (0440 root:wheel) and run visudo -cf ${SUDOERS_DST}"
 else
@@ -220,13 +225,13 @@ fi
 
 echo "==> Step 7: Live EACCES + Keychain negative-control probes across all 7 targets"
 PROBE_TARGETS=(
-  ".ssh:${SHYAM_HOME}/.ssh"
-  "login.keychain-db:${SHYAM_HOME}/Library/Keychains/login.keychain-db"
-  "Arc:${SHYAM_HOME}/Library/Application Support/Arc"
-  "Dia:${SHYAM_HOME}/Library/Application Support/Dia"
-  "Code:${SHYAM_HOME}/Code"
-  ".t3:${SHYAM_HOME}/.t3"
-  "herdr-core/default:${SHYAM_HOME}/.local/state/herdr-core/default"
+  ".ssh:${HOST_HOME}/.ssh"
+  "login.keychain-db:${HOST_HOME}/Library/Keychains/login.keychain-db"
+  "Arc:${HOST_HOME}/Library/Application Support/Arc"
+  "Dia:${HOST_HOME}/Library/Application Support/Dia"
+  "Code:${HOST_HOME}/Code"
+  ".t3:${HOST_HOME}/.t3"
+  "herdr-core/default:${HOST_HOME}/.local/state/herdr-core/default"
 )
 
 probe_failures=0
@@ -259,17 +264,17 @@ for spec in "${PROBE_TARGETS[@]}"; do
 done
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] probe keychain: sudo -n -u ${BUILDER_USER} -H /usr/bin/security dump-keychain (expect 0 Shyam items)"
+  echo "[dry-run] probe keychain: sudo -n -u ${BUILDER_USER} -H /usr/bin/security dump-keychain (expect 0 host items)"
 else
   set +e
   kc_out="$(sudo -n -u "$BUILDER_USER" -H /usr/bin/security dump-keychain 2>&1)"
   kc_rc=$?
   set -e
-  if [[ "$kc_out" == *"gh:github.com"* || "$kc_out" == *"${SHYAM_HOME}"* ]]; then
-    echo "FAIL keychain: agent-builder security dump-keychain exposed Shyam items" >&2
+  if [[ "$kc_out" == *"gh:github.com"* || "$kc_out" == *"${HOST_HOME}"* ]]; then
+    echo "FAIL keychain: agent-builder security dump-keychain exposed host items" >&2
     probe_failures=$((probe_failures + 1))
   else
-    echo "PASS keychain: security dump-keychain isolated (rc=${kc_rc}, zero Shyam items)"
+    echo "PASS keychain: security dump-keychain isolated (rc=${kc_rc}, zero host items)"
   fi
   if [[ "$probe_failures" -gt 0 ]]; then
     echo "ERROR: ${probe_failures} host isolation probe(s) failed" >&2

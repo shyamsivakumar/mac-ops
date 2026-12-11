@@ -1,12 +1,14 @@
 import { createHash, randomBytes } from "node:crypto"
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { appendFile, mkdir, readdir, readFile, stat } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Result, Schema } from "effect"
 
 export const JOURNAL_SCHEMA_VERSION = 2, DEFAULT_STATE_DIR = path.join(os.homedir(), ".local", "state", "coordinator")
-export const DEFAULT_JOURNAL_DIR = process.env.COORD_JOURNAL_DIR ?? path.join(DEFAULT_STATE_DIR, "journal"), DEFAULT_DECISIONS_PATH = process.env.COORDINATOR_DECISIONS ?? path.join(os.homedir(), "Code", "coordinator", "decisions.json")
+export const DEFAULT_CONFIG_DIR = process.env.COORD_CONFIG_DIR ?? path.join(os.homedir(), ".config", "coord")
+export const DEFAULT_JOURNAL_DIR = process.env.COORD_JOURNAL_DIR ?? path.join(DEFAULT_STATE_DIR, "journal")
+export const DEFAULT_DECISIONS_PATH = process.env.COORDINATOR_DECISIONS ?? (existsSync(path.join(os.homedir(), "Code", "coordinator", "decisions.json")) ? path.join(os.homedir(), "Code", "coordinator", "decisions.json") : path.join(DEFAULT_STATE_DIR, "decisions.json"))
 export const SHA_RE = /^[0-9a-f]{40}$/, HEAD_RE = /^[0-9a-fA-F]{7,40}$/, REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
 const SESSION_ID_RE = /^[A-Za-z0-9_.:%-]{1,256}$/, AUTH_INFRA_RE = /keychain|oauth|quota|rate[ _-]?limit|agent_exited|\b401\b|\b403\b|\b429\b|blocked_env/i
 export type UnknownRecord = Record<string, unknown>
@@ -276,8 +278,27 @@ export async function execCmd(argv: ReadonlyArray<string>, opts?: { readonly cwd
 }
 const hasCoordConfig = (root: string): boolean => existsSync(path.join(root, "coordinator", "config", "tickets.json"))
 export function resolveRepoRoot(startDir?: string): string {
-  const envRoot = sOpt(process.env.MAC_OPS_ROOT); if (envRoot) { const r = path.resolve(expandHome(envRoot)); if (hasCoordConfig(r)) return r }
+  for (const envVar of [process.env.COORD_ROOT, process.env.MAC_OPS_ROOT]) {
+    const envRoot = sOpt(envVar); if (envRoot) { const r = path.resolve(expandHome(envRoot)); if (hasCoordConfig(r)) return r }
+  }
   for (let cur = path.resolve(startDir ?? process.cwd()); ; cur = path.dirname(cur)) { if (hasCoordConfig(cur)) return cur; if (path.dirname(cur) === cur) break }
   const metaDir = typeof import.meta.dir === "string" ? import.meta.dir : ""; if (metaDir && !metaDir.startsWith("/$bunfs")) { const c = path.resolve(metaDir, "..", "..", ".."); if (hasCoordConfig(c)) return c }
-  const fallback = path.join(os.homedir(), "Code", "mac-ops"); return existsSync(fallback) ? fallback : path.resolve(startDir ?? process.cwd())
+  return path.resolve(startDir ?? process.cwd())
+}
+export function resolveConfigPath(filename: string, repoRoot?: string): string {
+  const envDir = sOpt(process.env.COORD_CONFIG_DIR)
+  if (envDir) { const p = path.join(path.resolve(expandHome(envDir)), filename); if (existsSync(p)) return p }
+  const root = path.resolve(repoRoot ?? resolveRepoRoot()), repoPath = path.join(root, "coordinator", "config", filename)
+  if (existsSync(repoPath)) return repoPath
+  const cfgPath = path.join(DEFAULT_CONFIG_DIR, filename); return existsSync(cfgPath) ? cfgPath : repoPath
+}
+export function resolveSelfRepo(repoRoot?: string): string | null {
+  const envRepo = sOpt(process.env.COORD_SELF_REPO); if (envRepo && REPO_RE.test(envRepo)) return envRepo
+  try { const p: unknown = JSON.parse(readFileSync(resolveConfigPath("tickets.json", repoRoot), "utf8")); if (isRecord(p) && typeof p.selfRepo === "string" && REPO_RE.test(p.selfRepo.trim())) return p.selfRepo.trim() } catch {}
+  try {
+    const gitCfg = readFileSync(path.join(path.resolve(repoRoot ?? resolveRepoRoot()), ".git", "config"), "utf8")
+    const m = /\[remote "origin"\][\s\S]*?\burl\s*=\s*(\S+)/.exec(gitCfg), slug = m?.[1] ? /[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(m[1])?.[1] ?? null : null
+    if (slug && REPO_RE.test(slug)) return slug
+  } catch {}
+  return null
 }

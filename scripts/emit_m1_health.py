@@ -16,7 +16,7 @@ import sys
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
-DEFAULT_HOST = "m1"
+DEFAULT_HOST = os.environ.get("COORD_REMOTE_HOST", "m1")
 DEFAULT_ADMISSION_LOAD = 12.0
 DEFAULT_HEAVY_CAP = 2
 SSH_CONNECT_TIMEOUT_SECONDS = 5
@@ -27,25 +27,29 @@ REMOTE_PROBE_SCRIPT = """
 import glob, json, os, subprocess
 loadavg = subprocess.check_output(["sysctl", "-n", "vm.loadavg"], text=True).strip()
 ncpu = subprocess.check_output(["sysctl", "-n", "hw.ncpu"], text=True).strip()
-cap_path = os.path.expanduser("~/.local/state/mac-ops/capacity.json")
+state_dirs = [os.path.expanduser(p) for p in ("~/.local/state/coordinator", "~/.local/state/mac-ops")]
 heavy_cap = None
-if os.path.exists(cap_path):
-    try:
-        with open(cap_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            heavy_cap = data.get("heavy_slots")
-    except (OSError, ValueError):
-        heavy_cap = None
+for sd in state_dirs:
+    cap_path = os.path.join(sd, "capacity.json")
+    if os.path.exists(cap_path):
+        try:
+            with open(cap_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                heavy_cap = data.get("heavy_slots")
+                break
+        except (OSError, ValueError):
+            heavy_cap = None
 heavy_live = 0
-for rec_path in glob.glob(os.path.expanduser("~/.local/state/mac-ops/heavy-jobs/*/record.json")):
-    try:
-        with open(rec_path, "r", encoding="utf-8") as fh:
-            rec = json.load(fh)
-        if isinstance(rec, dict) and rec.get("state") == "running":
-            heavy_live += 1
-    except (OSError, ValueError):
-        pass
+for sd in state_dirs:
+    for rec_path in glob.glob(os.path.join(sd, "heavy-jobs/*/record.json")):
+        try:
+            with open(rec_path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+            if isinstance(rec, dict) and rec.get("state") == "running":
+                heavy_live += 1
+        except (OSError, ValueError):
+            pass
 print(json.dumps({"loadavg": loadavg, "ncpu": ncpu, "heavy_cap": heavy_cap, "heavy_live": heavy_live}))
 """.strip()
 

@@ -267,7 +267,10 @@ describe("CLI smoke tests via runCli", () => {
     expect(impJson.score.since).toBe("14d")
     expect(impJson.plan.proposals).toEqual([])
 
-    const home = makeTmp("cli-home-")
+    const home = makeTmp("cli-home-"), cfgDir = makeTmp("cli-cfg-")
+    const initCli = await Effect.runPromise(runCli(["init", "--dir", cfgDir, "--repo", "octo/demo", "--json"]))
+    expect(initCli.code).toBe(0)
+    expect(JSON.parse(initCli.stdout ?? "{}").created).toHaveLength(3)
     const inst = await Effect.runPromise(runCli(["install", "--dry-run", "--json", "--checkout", fakeRepo, "--home", home]))
     expect(inst.code).toBe(0)
     const instJson = JSON.parse(inst.stdout ?? "{}")

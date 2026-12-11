@@ -6,7 +6,7 @@ import path from "node:path"
 import { type CheckCacheKeyOptions, type CheckReceipt, DEFAULT_CHECK_RECEIPTS_DIR, type GateVerdictInput, buildBlindGatePrompt, computeCheckCacheKey, decideGate, readCheckReceipt, runCheckSuite, verifyGateQuoteGrounding, writeCheckReceipt } from "./gate"
 import { diffTickDecisions, type TickActionSnapshot } from "./improve"
 import { DEFAULT_ACP_CONFIG_PATH, checkHostLoadHeadroom, cleanupAcpWorktree, deliverAcpWorktree, loadAcpRegistry, makeAcpAdapter, resolveRepoCheckout, runHostBlindGate } from "./sandbox"
-import { type CoordEvent, DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, type FoldedState, JOURNAL_SCHEMA_VERSION, acquireLease, appendEvents, checkInvariants, execCmd, expandHome, expireLeases, foldFrom, foldState, isPidAlive, isRecord, readJournal, releaseLease, resolveRepoRoot, sOpt, sha256Hex, splitLines, toMs, vendorOf } from "./state"
+import { type CoordEvent, DEFAULT_CONFIG_DIR, DEFAULT_DECISIONS_PATH, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, type FoldedState, JOURNAL_SCHEMA_VERSION, acquireLease, appendEvents, checkInvariants, execCmd, expandHome, expireLeases, foldFrom, foldState, isPidAlive, isRecord, readJournal, releaseLease, resolveConfigPath, resolveRepoRoot, resolveSelfRepo, sOpt, sha256Hex, splitLines, toMs, vendorOf } from "./state"
 
 export { type CheckCacheKeyOptions, type CheckReceipt, DEFAULT_CHECK_RECEIPTS_DIR, computeCheckCacheKey, readCheckReceipt, writeCheckReceipt }
 export const DEFAULT_CHECK_WORKTREES_DIR = path.join(DEFAULT_STATE_DIR, "check-worktrees"), DEFAULT_NODE_MODULES_CACHE_DIR = path.join(os.homedir(), ".cache", "coord-deps", "node_modules")
@@ -24,7 +24,7 @@ export interface TicketConfigResult { readonly maxLiveThreads: number; readonly 
 export interface LaunchRequest { readonly repo: string; readonly ticket: number; readonly runner: string; readonly prompt: string; readonly attempt: string; readonly kind: "build" | "fix"; readonly pr?: number | null; readonly head?: string | null; readonly branch?: string | null; readonly checkout?: string | null; readonly stateDir?: string; readonly repoRoot?: string }
 export type GhFn = (args: ReadonlyArray<string>) => Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }>
 export interface TickOptions {
-  readonly dryRun?: boolean; readonly journalDir?: string; readonly nowMs?: number; readonly repoRoot?: string; readonly repo?: string; readonly maxConcurrent?: number; readonly leaseTtlMs?: number; readonly maxLoad?: number
+  readonly dryRun?: boolean; readonly journalDir?: string; readonly nowMs?: number; readonly repoRoot?: string; readonly repo?: string; readonly selfRepo?: string | null; readonly maxConcurrent?: number; readonly leaseTtlMs?: number; readonly maxLoad?: number
   readonly stateDir?: string; readonly decisionsPath?: string; readonly issues?: ReadonlyArray<TicketIssue>; readonly checkReceiptsDir?: string; readonly checkWorktreesDir?: string; readonly nodeModulesCacheDir?: string
   readonly completedRuns?: ReadonlyArray<CompletedRun>; readonly gh?: GhFn; readonly maxAttempts?: number; readonly runners?: ReadonlyArray<string>; readonly runningBinarySha?: string | null; readonly receiptBinarySha?: string | null; readonly prevPrefixHash?: string | null
   readonly launchRunner?: (req: LaunchRequest) => Promise<{ readonly ok: boolean; readonly runId?: string; readonly error?: string }>
@@ -86,7 +86,7 @@ export function discoverRepoSkills(repoRoot: string, maxBytes = 2048): RepoSkill
 
 /** Build a pure builder prompt with ONLY ticket title/body, AGENT-RULES.md, repo-local skills, and optional raw findings. */
 export function buildPureBuilderPrompt(input: { readonly repo: string; readonly ticket: number; readonly title: string; readonly body: string; readonly repoRoot: string; readonly repairFindings?: string | null }): string {
-  let rules = ""; try { rules = readFileSync(path.join(path.resolve(input.repoRoot), "coordinator", "config", "AGENT-RULES.md"), "utf8").trim() } catch {}
+  let rules = ""; try { rules = readFileSync(resolveConfigPath("AGENT-RULES.md", input.repoRoot), "utf8").trim() } catch {}
   const skillsRes = discoverRepoSkills(input.repoRoot), notice = skillsRes.omittedCount > 0 ? `(${skillsRes.omittedCount} additional repo skill(s) omitted due to byte budget; inspect .agents/skills/ if needed)` : ""
   const skills = [skillsRes.text, notice].filter(Boolean).join("\n")
   return [
@@ -97,17 +97,17 @@ export function buildPureBuilderPrompt(input: { readonly repo: string; readonly 
   ].join("\n\n")
 }
 
-/** Load `coordinator/config/tickets.json`, filtering by `filterRepo` or skipping `maxBuilders === 0`. */
+/** Load `tickets.json`, filtering by `filterRepo` or skipping `maxBuilders === 0`. */
 export function loadTicketRepos(repoRoot: string, filterRepo?: string): TicketConfigResult {
   let maxLiveThreads = 2, rawRepos: Record<string, unknown> = {}
-  try { const p: unknown = JSON.parse(readFileSync(path.join(path.resolve(repoRoot), "coordinator", "config", "tickets.json"), "utf8")); if (isRecord(p)) { if (typeof p.maxLiveThreads === "number" && Number.isFinite(p.maxLiveThreads)) maxLiveThreads = p.maxLiveThreads; if (isRecord(p.repos)) rawRepos = p.repos } } catch {}
+  try { const p: unknown = JSON.parse(readFileSync(resolveConfigPath("tickets.json", repoRoot), "utf8")); if (isRecord(p)) { if (typeof p.maxLiveThreads === "number" && Number.isFinite(p.maxLiveThreads)) maxLiveThreads = p.maxLiveThreads; if (isRecord(p.repos)) rawRepos = p.repos } } catch {}
   const toCfg = (repo: string, v: unknown): TicketRepoConfig => { const r = isRecord(v) ? v : {}, co = sOpt(r.checkout); return { repo, ...(co ? { checkout: expandHome(co) } : {}), ...(typeof r.maxBuilders === "number" ? { maxBuilders: r.maxBuilders } : {}), ...(typeof r.uiVisualGate === "boolean" ? { uiVisualGate: r.uiVisualGate } : {}) } }
   return filterRepo ? { maxLiveThreads, repos: [toCfg(filterRepo, rawRepos[filterRepo])] } : { maxLiveThreads, repos: Object.entries(rawRepos).filter(([, v]) => !isRecord(v) || v.maxBuilders !== 0).map(([r, v]) => toCfg(r, v)) }
 }
 
 function pickRunnerModel(repoRoot: string, runner: string): string | null {
-  const local = path.join(path.resolve(repoRoot), "coordinator", "config", "acp_runners.json"), cfg = existsSync(local) ? local : existsSync(DEFAULT_ACP_CONFIG_PATH) ? DEFAULT_ACP_CONFIG_PATH : undefined
-  return cfg ? loadAcpRegistry(undefined, cfg)[runner]?.default_model ?? null : null
+  const cfg = resolveConfigPath("acp_runners.json", repoRoot)
+  return existsSync(cfg) ? loadAcpRegistry(undefined, cfg)[runner]?.default_model ?? null : null
 }
 
 /** Enqueue a builder/fixer ACP job directly to inbox without pre-creating the sandbox worktree. */
@@ -126,11 +126,11 @@ async function defaultExtractDiff(run: CompletedRun): Promise<{ readonly diff: s
   const diffRes = await execCmd(["git", "-C", run.worktree, "diff", `${run.base ?? "origin/main"}..${run.head}`]); return { diff: diffRes.stdout, bundlePath }
 }
 
-async function defaultHostCheck(worktree: string, repoRoot: string, repo?: string): Promise<HostCheckResult> {
+async function defaultHostCheck(worktree: string, repoRoot: string, repo?: string, selfRepo?: string | null): Promise<HostCheckResult> {
   const checkSh = path.join(worktree, "scripts", "check.sh"), targetRoot = existsSync(worktree) ? worktree : repoRoot
   if (existsSync(checkSh)) { const r = await execCmd(["bash", checkSh], { cwd: worktree }); return { command: "bash scripts/check.sh", exitCode: r.code, output: `${r.stdout}\n${r.stderr}`.trim() } }
-  const nMinus1 = path.join(os.homedir(), ".local", "bin", "coord")
-  if ((repo === "shyamsivakumar/mac-ops" || path.basename(repoRoot) === "mac-ops") && existsSync(nMinus1)) {
+  const nMinus1 = path.join(os.homedir(), ".local", "bin", "coord"), resolvedSelf = selfRepo !== undefined ? selfRepo : resolveSelfRepo(repoRoot)
+  if (resolvedSelf && repo === resolvedSelf && existsSync(nMinus1)) {
     const r = await execCmd([nMinus1, "check", "--repo", targetRoot]); return { command: `${nMinus1} check`, exitCode: r.code, output: `${r.stdout}\n${r.stderr}`.trim() }
   }
   const wtCore = path.join(worktree, "coordinator", "core-ts"), coreTsDir = existsSync(path.join(wtCore, "node_modules")) ? wtCore : path.join(repoRoot, "coordinator", "core-ts")
@@ -248,7 +248,7 @@ async function extractLiveDiffAndCheck(opts: TickOptions, run: { repo: string; t
   if (run.checkout && (await execCmd(["git", "-C", run.checkout, "cat-file", "-e", `${run.head}^{commit}`])).code !== 0) await execCmd(["git", "-C", run.checkout, "fetch", "--prune", "origin"])
   const diffPromise = opts.extractDiff ? opts.extractDiff(cr).then((d) => d.diff) : (async () => { let d = await execCmd(["git", "-C", run.checkout, "diff", `${run.base}..${run.head}`]); if (d.code !== 0) d = await execCmd(["git", "-C", run.checkout, "diff", `origin/${run.base}..${run.head}`]); return d.stdout })()
   if (opts.runHostCheck) { const [diff, chk] = await Promise.all([diffPromise, opts.runHostCheck(run.checkout, repoRoot)]); return { diff, chk } }
-  const [diff, wtRes] = await Promise.all([diffPromise, withWarmCheckWorktree({ repo: run.repo, checkout: run.checkout, head: run.head, checkWorktreesDir: opts.checkWorktreesDir, stateDir }, (wt) => runCachedHostCheck(wt, repoRoot, { receiptsDir: opts.checkReceiptsDir, stateDir, nodeModulesCacheDir: opts.nodeModulesCacheDir, runCheck: (w, r) => defaultHostCheck(w, r, run.repo) }))])
+  const [diff, wtRes] = await Promise.all([diffPromise, withWarmCheckWorktree({ repo: run.repo, checkout: run.checkout, head: run.head, checkWorktreesDir: opts.checkWorktreesDir, stateDir }, (wt) => runCachedHostCheck(wt, repoRoot, { receiptsDir: opts.checkReceiptsDir, stateDir, nodeModulesCacheDir: opts.nodeModulesCacheDir, runCheck: (w, r) => defaultHostCheck(w, r, run.repo, opts.selfRepo) }))])
   return wtRes.ok ? { diff, chk: wtRes.value } : { diff, chk: { command: "git worktree add", exitCode: 1, output: wtRes.error } }
 }
 
@@ -325,7 +325,8 @@ async function resolveGateDecision(p: {
   }
   if (p.decisionVerdict === "PASS") {
     if (p.builderVendor && (!p.gateVendor || p.builderVendor === p.gateVendor)) { await openNeed("same_vendor_merge", { builderVendor: p.builderVendor, gateVendor: p.gateVendor }); return }
-    if (p.repo === "shyamsivakumar/mac-ops") {
+    const selfRepo = p.opts.selfRepo !== undefined ? p.opts.selfRepo : resolveSelfRepo(p.repoRoot)
+    if (selfRepo && p.repo === selfRepo) {
       let diffText = p.diff
       if (diffText === undefined && p.opts.extractDiff) diffText = (await p.opts.extractDiff({ repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, base: p.base, worktree: p.checkout, runner: p.builderRunner })).diff
       else if (diffText === undefined && p.checkout) { const d = await execCmd(["git", "-C", p.checkout, "diff", `${p.base}..${p.head}`]); if (d.code === 0) diffText = d.stdout }
@@ -403,7 +404,7 @@ export async function executeTick(
     }
   }
   for (const run of opts.completedRuns ?? []) {
-    const { diff } = await (opts.extractDiff ?? defaultExtractDiff)(run), chk = await (opts.runHostCheck ?? ((w, r) => defaultHostCheck(w, r, run.repo)))(run.worktree, repoRoot)
+    const { diff } = await (opts.extractDiff ?? defaultExtractDiff)(run), chk = await (opts.runHostCheck ?? ((w, r) => defaultHostCheck(w, r, run.repo, opts.selfRepo)))(run.worktree, repoRoot)
     await dispatchGate({ repo: run.repo, ticket: run.ticket, pr: run.pr ?? null, head: run.head, base: run.base ?? "main", branch: `coord/t-${run.ticket}`, checkout: repoCfgMap.get(run.repo)?.checkout ?? run.worktree, builderRunner: run.runner, builderModel: run.model ?? null, builderThread: run.thread ?? null, acceptanceCriteria: run.acceptanceCriteria ?? "", diff, chk, worktreeForCleanup: run.worktree })
   }
   for (const a of actions) {
@@ -473,7 +474,8 @@ export function renderLaunchdPlist(label: typeof V2_TICK_LABEL | typeof ACP_SUPE
 }
 
 async function reloadLaunchdLabels(home: string, labels: ReadonlyArray<string>, runCmd: InstallOptions["runCmd"] = execCmd): Promise<Array<string>> {
-  const launchDir = path.join(home, "Library", "LaunchAgents"), uid = typeof process.getuid === "function" ? process.getuid() : 501, reloaded: Array<string> = []
+  if (typeof process.getuid !== "function") throw new Error("process.getuid is required for launchctl reload")
+  const launchDir = path.join(home, "Library", "LaunchAgents"), uid = process.getuid(), reloaded: Array<string> = []
   for (const lbl of labels) {
     await runCmd(["launchctl", "bootout", `gui/${uid}/${lbl}`]); const plistPath = path.join(launchDir, `${lbl}.plist`)
     let res = await runCmd(["launchctl", "bootstrap", `gui/${uid}`, plistPath])
@@ -491,7 +493,7 @@ export async function installCoordinator(opts: InstallOptions): Promise<InstallR
   const checkout = path.resolve(opts.checkout), home = path.resolve(opts.home), dryRun = Boolean(opts.dryRun), verifyOnly = Boolean(opts.verifyOnly), nowSec = opts.now ?? Math.floor(Date.now() / 1000), sourceBinary = path.join(checkout, "coordinator", "core-ts", "dist", "coord")
   const libDir = path.join(home, ".local", "lib", "coordinator"), releasesDir = path.join(libDir, "releases"), currentLink = path.join(libDir, "current"), previousLink = path.join(libDir, "previous"), binLink = path.join(home, ".local", "bin", "coord")
   const m1Src = path.join(checkout, "scripts", "emit_m1_health.py"), m1Link = path.join(home, ".local", "bin", "emit-m1-health"), hasM1 = (await stat(m1Src).catch(() => null))?.isFile() ?? false
-  const launchDir = path.join(home, "Library", "LaunchAgents"), m1Plist = path.join(launchDir, `${M1_HEALTH_LABEL}.plist`), receiptPath = path.join(home, ".local", "state", "mac-ops", RECEIPT_FILENAME)
+  const launchDir = path.join(home, "Library", "LaunchAgents"), m1Plist = path.join(launchDir, `${M1_HEALTH_LABEL}.plist`), receiptPath = path.join(home, ".local", "state", "coordinator", RECEIPT_FILENAME)
   const plists = [
     { label: V2_TICK_LABEL, path: path.join(launchDir, `${V2_TICK_LABEL}.plist`), content: renderLaunchdPlist(V2_TICK_LABEL, home, opts.intervalSeconds) },
     { label: ACP_SUPERVISOR_LABEL, path: path.join(launchDir, `${ACP_SUPERVISOR_LABEL}.plist`), content: renderLaunchdPlist(ACP_SUPERVISOR_LABEL, home) },
@@ -536,7 +538,7 @@ export async function installCoordinator(opts: InstallOptions): Promise<InstallR
 /** Auto-rollback `current` -> `previous` if a newly installed coordinator produces no `tick_ended` past grace period. */
 export async function runWatchdog(opts: WatchdogOptions = {}): Promise<WatchdogResult> {
   const home = path.resolve(opts.home ?? os.homedir()), nowMs = opts.nowMs ?? Date.now(), maxStaleMs = opts.maxStaleMs ?? 600_000
-  const receiptPath = path.join(home, ".local", "state", "mac-ops", RECEIPT_FILENAME), journalDir = opts.journalDir ?? path.join(home, ".local", "state", "coordinator", "journal")
+  const receiptPath = path.join(home, ".local", "state", "coordinator", RECEIPT_FILENAME), journalDir = opts.journalDir ?? path.join(home, ".local", "state", "coordinator", "journal")
   let rec: Record<string, unknown>, installedAt = 0; try { const parsed: unknown = JSON.parse(await readFile(receiptPath, "utf8")); if (!isRecord(parsed) || typeof parsed.installed_at !== "number") return { ok: true, action: "no_receipt" }; rec = parsed; installedAt = parsed.installed_at } catch { return { ok: true, action: "no_receipt" } }
   const installedAtMs = toMs(installedAt); if (nowMs - installedAtMs < maxStaleMs) return { ok: true, action: "grace_period", detail: `${nowMs - installedAtMs}ms < ${maxStaleMs}ms` }
   const jr = await readJournal(journalDir).catch(() => ({ events: [] as Array<CoordEvent>, unknown: [], unreadable: 0 }))
@@ -583,6 +585,20 @@ export function replayJournalWindow(events: ReadonlyArray<CoordEvent>, opts?: { 
     state = foldFrom(state, [ev], tsMs)
   }
   const diff = diffTickDecisions(expectedTicks, actualTicks); return { ok: diff.diffCount === 0, days, sinceMs, nowMs, ...diff }
+}
+
+/** Scaffold portable user config (`tickets.json`, `acp_runners.json`, `AGENT-RULES.md`) in `DEFAULT_CONFIG_DIR`. */
+export async function initCoordConfig(opts?: { readonly dir?: string; readonly repo?: string; readonly force?: boolean; readonly nowMs?: number }): Promise<{ readonly ok: boolean; readonly dir: string; readonly created: Array<string>; readonly skipped: Array<string> }> {
+  const dir = path.resolve(expandHome(opts?.dir ?? DEFAULT_CONFIG_DIR)), force = Boolean(opts?.force), created: Array<string> = [], skipped: Array<string> = []
+  const exp = new Date((opts?.nowMs ?? Date.now()) + 30 * 86_400_000).toISOString().slice(0, 10), selfRepo = sOpt(opts?.repo) ?? resolveSelfRepo()
+  const files: ReadonlyArray<readonly [string, string]> = [
+    ["tickets.json", `${JSON.stringify({ maxLiveThreads: 4, runner: "acp", ...(selfRepo ? { selfRepo } : {}), repos: selfRepo ? { [selfRepo]: {} } : {} }, null, 2)}\n`],
+    ["acp_runners.json", `${JSON.stringify({ runners: { codex: { command: "codex-acp", args: [], mode: "agent-full-access", default_model: "gpt-6.2-sol[high]", enabled: true }, claude: { command: "claude-agent-acp", args: [], mode: "bypassPermissions", default_model: "opus", enabled: true } } }, null, 2)}\n`],
+    ["AGENT-RULES.md", `# Agent Rules\n\n1. Stay strictly inside the ticket scope and assigned worktree. [expires: ${exp}]\n2. Run local checks before finishing; report concrete blockers instead of looping. [expires: ${exp}]\n`],
+  ]
+  await mkdir(dir, { recursive: true })
+  for (const [name, content] of files) { const t = path.join(dir, name); if (!force && existsSync(t)) { skipped.push(t); continue }; await atomicWrite(t, content, 0o644); created.push(t) }
+  return { ok: true, dir, created, skipped }
 }
 
 /** Minimal `coord ticket <list|open|close>` wrapper over `gh`. */

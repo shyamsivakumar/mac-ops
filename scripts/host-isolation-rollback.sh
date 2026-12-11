@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SHYAM_USER="${SHYAM_USER:-shyamsivakumar}"
-SHYAM_HOME="/Users/${SHYAM_USER}"
-BUILDER_USER="agent-builder"
-BUILDER_HOME="/Users/agent-builder"
+HOST_USER="${HOST_USER:-${SUDO_USER:-$(id -un)}}"
+if [[ -z "$HOST_USER" || "$HOST_USER" == "root" ]]; then
+  echo "ERROR: HOST_USER resolved to '${HOST_USER:-empty}'; pass HOST_USER=<user>" >&2
+  exit 1
+fi
+HOST_HOME="${HOST_HOME:-$(dscl . -read "/Users/${HOST_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')}"
+HOST_HOME="${HOST_HOME:-/Users/${HOST_USER}}"
+BUILDER_USER="${BUILDER_USER:-agent-builder}"
+BUILDER_HOME="${BUILDER_HOME:-/Users/${BUILDER_USER}}"
 WRAPPER_DST="/usr/local/libexec/agent-builder-exec"
 SUDOERS_DST="/etc/sudoers.d/agent-builder"
 MODE_BACKUP="/var/db/agent-builder-isolation-modes.bak"
@@ -111,16 +116,16 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   rm -f "$PF_CONF_BACKUP"
 fi
 
-echo "==> Step 3: Restore ${SHYAM_USER} directory modes (non-recursive)"
+echo "==> Step 3: Restore ${HOST_USER} directory modes (non-recursive)"
 DEFAULT_RESTORE_DIRS=(
-  "0755:${SHYAM_HOME}/Code"
-  "0755:${SHYAM_HOME}/.t3"
-  "0755:${SHYAM_HOME}/.coordinator"
-  "0755:${SHYAM_HOME}/.claude"
-  "0755:${SHYAM_HOME}/.codex"
-  "0755:${SHYAM_HOME}/.cursor"
-  "0755:${SHYAM_HOME}/.pi"
-  "0750:${SHYAM_HOME}/.config/gh"
+  "0755:${HOST_HOME}/Code"
+  "0755:${HOST_HOME}/.t3"
+  "0755:${HOST_HOME}/.coordinator"
+  "0755:${HOST_HOME}/.claude"
+  "0755:${HOST_HOME}/.codex"
+  "0755:${HOST_HOME}/.cursor"
+  "0755:${HOST_HOME}/.pi"
+  "0750:${HOST_HOME}/.config/gh"
 )
 
 if [[ -f "$MODE_BACKUP" && -r "$MODE_BACKUP" ]]; then

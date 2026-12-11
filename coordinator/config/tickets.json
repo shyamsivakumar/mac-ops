@@ -1,6 +1,7 @@
 {
   "maxLiveThreads": 12,
   "runner": "acp",
+  "selfRepo": "shyamsivakumar/mac-ops",
   "repos": {
     "shyamsivakumar/strategy-replay-workbench": {
       "key": "SRW",

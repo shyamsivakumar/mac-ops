@@ -5,16 +5,18 @@ import os from "node:os"
 import path from "node:path"
 import { randomBytes } from "node:crypto"
 import { parseGateReply } from "./gate"
-import { appendEvents, atomicWriteJsonSync, type CoordEvent, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, errMsg, execCmd, execCmdBytes, expandHome, HEAD_RE, isPidAlive, isRecord, JOURNAL_SCHEMA_VERSION, REPO_RE, resolveRepoRoot, sha256Hex, sOpt, splitLines, type UnknownRecord, validSessionId } from "./state"
+import { appendEvents, atomicWriteJsonSync, type CoordEvent, DEFAULT_JOURNAL_DIR, DEFAULT_STATE_DIR, errMsg, execCmd, execCmdBytes, expandHome, HEAD_RE, isPidAlive, isRecord, JOURNAL_SCHEMA_VERSION, REPO_RE, resolveConfigPath, resolveRepoRoot, sha256Hex, sOpt, splitLines, type UnknownRecord, validSessionId } from "./state"
 
-export const DEFAULT_WORKTREE_ROOT = "/Users/agent-builder/worktrees", DEFAULT_SCRATCH_ROOT = "/Users/agent-builder/scratch"
-export const DEFAULT_BUILDER_HOME = "/Users/agent-builder", DEFAULT_WRAPPER_PATH = "/usr/local/libexec/agent-builder-exec"
+export const DEFAULT_BUILDER_USER = process.env.COORD_BUILDER_USER ?? "agent-builder"
+export const DEFAULT_BUILDER_HOME = process.env.COORD_BUILDER_HOME ?? path.join("/Users", DEFAULT_BUILDER_USER)
+export const DEFAULT_WORKTREE_ROOT = path.join(DEFAULT_BUILDER_HOME, "worktrees"), DEFAULT_SCRATCH_ROOT = path.join(DEFAULT_BUILDER_HOME, "scratch")
+export const DEFAULT_WRAPPER_PATH = process.env.COORD_WRAPPER_PATH ?? "/usr/local/libexec/agent-builder-exec"
 export const DEFAULT_LOG_DIR = path.join(os.homedir(), "Library", "Logs", "coordinator", "sessions")
 export const DEFAULT_INBOX_DIR = path.join(DEFAULT_STATE_DIR, "acp-inbox")
-export const DEFAULT_ACP_CONFIG_PATH = path.join(resolveRepoRoot(), "coordinator", "config", "acp_runners.json")
+export const DEFAULT_ACP_CONFIG_PATH = resolveConfigPath("acp_runners.json", resolveRepoRoot())
 export const SECRET_ENV_RE = /(?:API_KEY|_TOKEN|SECRET|ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_API|CODEX_API)/i
 
-const PROBE_WT = `${DEFAULT_WORKTREE_ROOT}/_probe`, PROBE_SC = `${DEFAULT_SCRATCH_ROOT}/_probe`, SHYAM_LOCKED = ["Code", ".t3", ".coordinator", ".claude", ".codex", ".cursor", ".pi", ".config/gh"] as const, BUILDER_LOCKED = ["worktrees", "scratch"] as const
+const PROBE_WT = `${DEFAULT_WORKTREE_ROOT}/_probe`, PROBE_SC = `${DEFAULT_SCRATCH_ROOT}/_probe`, HOST_LOCKED = ["Code", ".t3", ".coordinator", ".claude", ".codex", ".cursor", ".pi", ".config/gh"] as const, BUILDER_LOCKED = ["worktrees", "scratch"] as const
 const SAFE_BRANCH_RE = /^[A-Za-z0-9._/-]+$/, FORBIDDEN_CI_RE = /^(?:\.github\/workflows\/|\.woodpecker(?:\/|$)|\.woodpecker\.ya?ml$)/
 const STOP_OUTCOMES: Readonly<Record<string, string>> = { end_turn: "finished", cancelled: "stopped", canceled: "stopped", max_tokens: "max_tokens", refused: "refused" }
 const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
@@ -61,7 +63,7 @@ export function validateWorktreePath(worktree: string, root: string = DEFAULT_WO
   return resWt
 }
 
-const sudoPrefix = (wp?: string): Array<string> => ["sudo", "-n", "-u", "agent-builder", "-H", wp ?? DEFAULT_WRAPPER_PATH]
+const sudoPrefix = (wp?: string): Array<string> => ["sudo", "-n", "-u", DEFAULT_BUILDER_USER, "-H", wp ?? DEFAULT_WRAPPER_PATH]
 export function buildIsolatedCommand(opts: IsolatedCommandOptions): Array<string> {
   if (opts.cmd.length === 0) throw new Error("Isolated command must not be empty")
   return [...sudoPrefix(opts.wrapperPath), "--worktree", opts.worktree, "--scratch", opts.scratch, ...(opts.mkdirWorktree ? ["--mkdir-worktree"] : []), ...(opts.allowCheckoutWrite === false ? ["--no-checkout-write"] : []), ...(opts.allowGitExec === false ? ["--no-git-exec"] : []), ...(opts.role === "gate" ? ["--role", "gate"] : []), "--", ...opts.cmd]
@@ -83,11 +85,12 @@ export async function killAgentPid(pid: number, wrapperPath?: string): Promise<{
   if (!Number.isInteger(pid) || pid <= 1) throw new Error(`Invalid agent pid: ${pid}`)
   let targets = [pid]
   if ((await execCmd(["/bin/ps", "-o", "uid=", "-p", String(pid)])).stdout.trim() === "0") {
-    const all = await execCmd(["/bin/ps", "-axo", "pid=,ppid=,uid="])
+    const [all, uidRes] = await Promise.all([execCmd(["/bin/ps", "-axo", "pid=,ppid=,uid="]), execCmd(["/usr/bin/id", "-u", DEFAULT_BUILDER_USER])])
+    const builderUid = uidRes.code === 0 && /^\d+$/.test(uidRes.stdout.trim()) ? uidRes.stdout.trim() : "502"
     if (all.code === 0) {
       const rows = splitLines(all.stdout).map((l) => l.trim().split(/\s+/)).map(([p, pp, u]) => ({ pid: Number(p), ppid: Number(pp), uid: u })).filter((r) => Number.isInteger(r.pid) && r.pid > 1)
       const kids: Array<number> = [], q = [pid], seen = new Set([pid])
-      while (q.length > 0) { const c = q.shift()!; for (const r of rows) if (r.ppid === c && !seen.has(r.pid)) { seen.add(r.pid); q.push(r.pid); if (r.uid === "502") kids.push(r.pid) } }
+      while (q.length > 0) { const c = q.shift()!; for (const r of rows) if (r.ppid === c && !seen.has(r.pid)) { seen.add(r.pid); q.push(r.pid); if (r.uid === builderUid) kids.push(r.pid) } }
       if (kids.length > 0) targets = kids
     }
   }
@@ -101,17 +104,17 @@ export function checkHostLoadHeadroom(maxLoad?: number, loadavg?: readonly [numb
   return { ok, load1, load5, cpus, maxLoad: limit, detail: ok ? `load1=${load1} <= ${limit}` : `load1=${load1} exceeds headroom ${limit}` }
 }
 
-export async function checkHostIsolation(opts?: { shyamHome?: string; builderHome?: string; wrapperPath?: string; sudoersPath?: string }): Promise<HostIsolationStatus> {
-  const shyamHome = opts?.shyamHome ?? os.homedir(), builderHome = opts?.builderHome ?? DEFAULT_BUILDER_HOME, wp = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH, sp = opts?.sudoersPath ?? "/etc/sudoers.d/agent-builder"
-  const idRes = await execCmd(["/usr/bin/id", "-u", "agent-builder"]), userExists = idRes.code === 0 && Number.parseInt(idRes.stdout.trim(), 10) > 0
+export async function checkHostIsolation(opts?: { hostHome?: string; builderUser?: string; builderHome?: string; wrapperPath?: string; sudoersPath?: string }): Promise<HostIsolationStatus> {
+  const hostHome = opts?.hostHome ?? os.homedir(), bUser = opts?.builderUser ?? DEFAULT_BUILDER_USER, builderHome = opts?.builderHome ?? DEFAULT_BUILDER_HOME, wp = opts?.wrapperPath ?? DEFAULT_WRAPPER_PATH, sp = opts?.sudoersPath ?? `/etc/sudoers.d/${bUser}`
+  const idRes = await execCmd(["/usr/bin/id", "-u", bUser]), userExists = idRes.code === 0 && Number.parseInt(idRes.stdout.trim(), 10) > 0
   let nonAdmin = false
   if (userExists) {
-    const [gr, adm] = await Promise.all([execCmd(["/usr/bin/id", "-Gn", "agent-builder"]), execCmd(["/usr/sbin/dseditgroup", "-o", "checkmember", "-m", "agent-builder", "admin"])])
+    const [gr, adm] = await Promise.all([execCmd(["/usr/bin/id", "-Gn", bUser]), execCmd(["/usr/sbin/dseditgroup", "-o", "checkmember", "-m", bUser, "admin"])])
     const groups = gr.stdout.trim().split(/\s+/).filter(Boolean)
     nonAdmin = gr.code === 0 && !groups.includes("admin") && !groups.includes("wheel") && adm.code !== 0
   }
   const d700 = (dp: string) => { try { const st = statSync(dp); return st.isDirectory() ? { path: dp, mode: (st.mode & 0o777).toString(8).padStart(3, "0"), ok: (st.mode & 0o777) === 0o700 } : { path: dp, mode: null, ok: false } } catch { return { path: dp, mode: null, ok: false } } }
-  const dirsLocked700 = [...SHYAM_LOCKED.map((r) => d700(path.join(shyamHome, r))), ...BUILDER_LOCKED.map((r) => d700(path.join(builderHome, r)))]
+  const dirsLocked700 = [...HOST_LOCKED.map((r) => d700(path.join(hostHome, r))), ...BUILDER_LOCKED.map((r) => d700(path.join(builderHome, r)))]
   const wrapperInstalled = (() => { try { const st = statSync(wp); return st.isFile() && (st.mode & 0o111) !== 0 } catch { return false } })(), sudoersInstalled = existsSync(sp)
   return { ready: userExists && nonAdmin && dirsLocked700.every((d) => d.ok) && wrapperInstalled && sudoersInstalled, userExists, nonAdmin, dirsLocked700, wrapperInstalled, sudoersInstalled }
 }

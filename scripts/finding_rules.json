@@ -62,5 +62,29 @@
     "pattern": ":\\s*any\\b|\\bas\\s+any\\b|\\bas\\s+unknown\\b",
     "scope": "added",
     "message": "TypeScript any and unsafe casts (as any / as unknown) are banned in coordinator/core-ts/src/*.ts"
+  },
+  {
+    "id": "no-host-coupling-ts",
+    "check": "grep",
+    "paths": "coordinator/core-ts/src/*.ts",
+    "pattern": "shyamsivakumar|Shyams-M4|shyams-m1|/Users/shyamsivakumar",
+    "scope": "file",
+    "message": "Do not hardcode personal usernames, hostnames, or home paths in core-ts runtime"
+  },
+  {
+    "id": "no-host-coupling-sh",
+    "check": "grep",
+    "paths": "scripts/*.sh",
+    "pattern": "shyamsivakumar|Shyams-M4|shyams-m1|/Users/shyamsivakumar",
+    "scope": "file",
+    "message": "Do not hardcode personal usernames, hostnames, or home paths in scripts"
+  },
+  {
+    "id": "no-host-coupling-wrapper",
+    "check": "grep",
+    "paths": "scripts/agent-builder-exec",
+    "pattern": "shyamsivakumar|Shyams-M4|shyams-m1|/Users/shyamsivakumar",
+    "scope": "file",
+    "message": "Do not hardcode personal usernames, hostnames, or home paths in agent-builder-exec"
   }
 ]

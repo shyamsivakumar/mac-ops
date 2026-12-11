@@ -6,11 +6,11 @@ import { Result, Schema } from "effect"
 import {
   acquireLease, appendEvents, checkInvariants, type CoordEvent, EventKindSchema, execCmd, expireLeases, foldFrom,
   foldState, JOURNAL_SCHEMA_VERSION, parseCommitSha, parseJournalLines, parseTreeSha, parseVendor, readJournal,
-  releaseLease, renewLease, resolveRepoRoot, sha256Hex, splitLines, stepEvent, toMs, verifyWarmWorktreeInvariant,
+  releaseLease, renewLease, resolveConfigPath, resolveRepoRoot, resolveSelfRepo, sha256Hex, splitLines, stepEvent, toMs, verifyWarmWorktreeInvariant,
 } from "../src/state"
 import {
   ACP_SUPERVISOR_LABEL, buildPureBuilderPrompt, type CompletedRun, decideTick,
-  defaultLaunchBuilder, discoverRepoSkills, ensureCachedNodeModules, installCoordinator, loadTicketRepos,
+  defaultLaunchBuilder, discoverRepoSkills, ensureCachedNodeModules, initCoordConfig, installCoordinator, loadTicketRepos,
   prewarmHostCheck, renderLaunchdPlist, replayJournalWindow, runCachedHostCheck, runTick, runWatchdog,
   touchesKernelPath, V2_TICK_LABEL, WATCHDOG_LABEL, withWarmCheckWorktree,
 } from "../src/loop"
@@ -986,9 +986,9 @@ describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kerne
     for (const kernelFile of ["scripts/finding_rules.json", "coordinator/core-ts/src/state.ts"]) {
       const jDir = makeTmp("kern-j-"), sDir = makeTmp("kern-s-"), repoRoot = makeTmp("kern-r-"), decPath = path.join(makeTmp("kern-d-"), "decisions.json")
       let merged = 0
-      const run: CompletedRun = { repo: "shyamsivakumar/mac-ops", ticket: 50, pr: 50, head: HEAD_A, worktree: "/tmp/wt-50", runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "Kernel change" }
+      const run: CompletedRun = { repo: "acme/harness", ticket: 50, pr: 50, head: HEAD_A, worktree: "/tmp/wt-50", runner: "claude", model: "claude-opus", thread: "t-b", acceptanceCriteria: "Kernel change" }
       const res = await runTick({
-        journalDir: jDir, stateDir: sDir, repoRoot, decisionsPath: decPath, nowMs: 1_700_000_050_000, maxLoad: 10_000, issues: [], completedRuns: [run],
+        journalDir: jDir, stateDir: sDir, repoRoot, selfRepo: "acme/harness", decisionsPath: decPath, nowMs: 1_700_000_050_000, maxLoad: 10_000, issues: [], completedRuns: [run],
         extractDiff: async () => ({ diff: `diff --git a/${kernelFile} b/${kernelFile}\n--- a/${kernelFile}\n+++ b/${kernelFile}\n@@ -1,1 +1,2 @@\n+added\n` }),
         runHostCheck: async () => ({ command: "coord check", exitCode: 0, output: "PASS" }),
         runGateReviewer: async () => ({ reviewerModel: "gpt-6.2-sol", thread: "t-g", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nVERDICT: PASS` }),
@@ -996,7 +996,7 @@ describe("decideTick, retries/fairness/circuit-breaker, watchdog rollback, kerne
       })
       expect(merged).toBe(0)
       expect(res.completed).toEqual([])
-      expect(res.decisionsOpened).toEqual(["shyamsivakumar/mac-ops#50"])
+      expect(res.decisionsOpened).toEqual(["acme/harness#50"])
       const jr = await readJournal(jDir)
       expect(jr.events.some((e) => e.event === "decision_opened" && e.data?.reason === "kernel_path_touch")).toBe(true)
     }
@@ -1354,5 +1354,29 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     writeFileSync(path.join(wt, "dirty.txt"), "untracked\n")
     const inv6Dirty = await verifyWarmWorktreeInvariant(wt, treeSha)
     expect(inv6Dirty).toEqual({ ok: false, treeSha: null, reason: "dirty_worktree" })
+  })
+
+  test("portable resolveConfigPath, resolveSelfRepo, and initCoordConfig", async () => {
+    const repo = makeTmp("port-repo-"), cfgDir = makeTmp("port-cfg-")
+    mkdirSync(path.join(repo, ".git"), { recursive: true })
+    writeFileSync(path.join(repo, ".git", "config"), '[remote "origin"]\n\turl = git@github.com:octo/demo-harness.git\n')
+    expect(resolveSelfRepo(repo)).toBe("octo/demo-harness")
+
+    writeFileSync(path.join(repo, ".git", "config"), '[remote "origin"]\n\turl = https://github.com/octo/https-harness.git\n')
+    expect(resolveSelfRepo(repo)).toBe("octo/https-harness")
+
+    mkdirSync(path.join(repo, "coordinator", "config"), { recursive: true })
+    writeFileSync(path.join(repo, "coordinator", "config", "tickets.json"), JSON.stringify({ selfRepo: "octo/explicit-self", repos: {} }))
+    expect(resolveSelfRepo(repo)).toBe("octo/explicit-self")
+    expect(resolveConfigPath("tickets.json", repo)).toBe(path.join(repo, "coordinator", "config", "tickets.json"))
+
+    const init1 = await initCoordConfig({ dir: cfgDir, repo: "octo/init-repo", nowMs: Date.UTC(2026, 11, 11) })
+    expect(init1.ok).toBe(true)
+    expect(init1.created).toHaveLength(3)
+    const init2 = await initCoordConfig({ dir: cfgDir, repo: "octo/other", nowMs: Date.UTC(2026, 11, 11) })
+    expect(init2.created).toEqual([])
+    expect(init2.skipped).toHaveLength(3)
+    const tJson = JSON.parse(readFileSync(path.join(cfgDir, "tickets.json"), "utf8")) as Record<string, unknown>
+    expect(tJson.selfRepo).toBe("octo/init-repo")
   })
 })

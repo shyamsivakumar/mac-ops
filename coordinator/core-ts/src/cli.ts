@@ -5,13 +5,13 @@ import path from "node:path"
 import { Cause, Effect, Exit } from "effect"
 import { recordUiManifest, runCheckSuite, verifyUiManifest } from "./gate"
 import { collectGhPrOutcomes, collectGitReverts, parseSinceWindowMs, planSelfHeal, scoreWindow } from "./improve"
-import { installCoordinator, loadTicketRepos, prewarmHostCheck, type PrewarmHostCheckOptions, type PrewarmHostCheckResult, replayJournalWindow, runTicketCli, runTick, runWatchdog } from "./loop"
+import { initCoordConfig, installCoordinator, loadTicketRepos, prewarmHostCheck, type PrewarmHostCheckOptions, type PrewarmHostCheckResult, replayJournalWindow, runTicketCli, runTick, runWatchdog } from "./loop"
 import {
   DEFAULT_ACP_CONFIG_PATH, DEFAULT_SCRATCH_ROOT, DEFAULT_WRAPPER_PATH, buildIsolatedCommand,
   checkHostIsolation, cleanupAcpWorktree, deliverAcpWorktree, isGateJob, killAgentPid, prepareAcpWorktree,
   runIsolationProbes, serveAcpSupervisor
 } from "./sandbox"
-import { type CoordEvent, DEFAULT_JOURNAL_DIR, HEAD_RE, JOURNAL_SCHEMA_VERSION, appendEvents, checkInvariants, execCmd, foldState, isRecord, readJournal, resolveRepoRoot, sOpt } from "./state"
+import { type CoordEvent, DEFAULT_JOURNAL_DIR, HEAD_RE, JOURNAL_SCHEMA_VERSION, appendEvents, checkInvariants, execCmd, foldState, isRecord, readJournal, resolveRepoRoot, resolveSelfRepo, sOpt } from "./state"
 
 export const CLI_VERSION = "0.2.0"
 export interface CliOutput { readonly code: number; readonly stdout?: string; readonly stderr?: string }
@@ -29,6 +29,7 @@ const CMD_FLAGS: Record<string, FlagSpec> = {
   watchdog: flagSpec(["--dry-run", "--json"], ["--home", "--journal", "--now", "--max-stale-ms"]),
   replay: flagSpec(["--json"], ["--days", "--journal", "--now"]),
   probe: flagSpec(["--json"], []),
+  init: flagSpec(["--force", "--json"], ["--dir", "--repo"]),
   install: flagSpec(["--dry-run", "--verify", "--json"], ["--home", "--checkout", "--interval"]),
 }
 
@@ -88,6 +89,7 @@ const helpText = () => [
   "  coord watchdog [--home <p>] [--journal <p>] [--now <ms>] [--max-stale-ms <ms>] [--dry-run] [--json]",
   "  coord replay [--days 7] [--journal <p>] [--now <ms>] [--json]",
   "  coord probe [--json]",
+  "  coord init [--dir <p>] [--repo <owner/repo>] [--force] [--json]",
   "  coord install [--dry-run] [--verify] [--home <p>] [--checkout <p>] [--interval <s>] [--json]",
   "  coord ticket <list|open|close> ...",
   "  coord ui-evidence <record|verify> --dir <p> --head <sha> [--repo <owner/repo>] [--min <n>] [--json]"
@@ -167,7 +169,8 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
         ]))
         const score = scoreWindow(jr.events, { ...(day ? { day } : { since }), nowMs, gitReverts, ...(prOutcomes ? { prOutcomes } : {}) })
         if (cmd === "score") return { code: 0, stdout: json ? JSON.stringify(score, null, 2) : `score ${score.since}: escaped=${score.escaped_defects.count} gate=${score.gate_calibration.agree}/${score.gate_calibration.labeled} (${score.gate_calibration.status}) zero_touch=${score.zero_touch.zero_touch_merges}/${score.zero_touch.admitted_tickets} stuck=${score.stuck_leases} violations=${score.invariant_violations}` }
-        const targetRepo = p.vals["--repo"] ?? "shyamsivakumar/mac-ops", violations = checkInvariants(foldState(jr.events, nowMs), { nowMs }).violations
+        const targetRepo = p.vals["--repo"] ?? resolveSelfRepo(repoRoot), violations = checkInvariants(foldState(jr.events, nowMs), { nowMs }).violations
+        if (!targetRepo) return { code: 1, stderr: "coord improve: pass --repo <owner/repo> or configure selfRepo in tickets.json" }
         let openTickets: Array<{ title: string; labels?: ReadonlyArray<string> }> = []
         if (!dryRun) {
           const ghLs = yield* Effect.promise(() => execCmd(["gh", "issue", "list", "-R", targetRepo, "--state", "open", "--json", "title,labels", "--limit", "100"]))
@@ -198,6 +201,12 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     if (cmd === "probe") {
       const [pr, host] = yield* Effect.promise(() => Promise.all([runIsolationProbes(), checkHostIsolation()])), ok = pr.status === "PASS" && pr.vacuous === 0
       return { code: ok ? 0 : 1, stdout: json ? JSON.stringify({ ...pr, host }, null, 2) : [...pr.probes.map((x) => `${x.status} ${x.name}: ${x.detail}`), `status=${pr.status} vacuous=${pr.vacuous} host_ready=${host.ready}`].join("\n") }
+    }
+    if (cmd === "init") {
+      try {
+        const res = yield* Effect.promise(() => initCoordConfig({ dir: p.vals["--dir"], repo: p.vals["--repo"], force: p.bools.has("--force") }))
+        return { code: 0, stdout: json ? JSON.stringify(res, null, 2) : `init ${res.dir}: created=${res.created.length} skipped=${res.skipped.length}` }
+      } catch (err) { return { code: 1, stderr: `coord init: ${errStr(err)}` } }
     }
     if (cmd === "install") {
       const pInt = optNum(p.vals["--interval"], "--interval"); if (pInt.err) return { code: 1, stderr: `coord install: ${pInt.err}` }

@@ -18,7 +18,7 @@ import time
 WORKTREE_ROOT = "/Users/agent-builder/worktrees"
 SCRATCH_ROOT = "/Users/agent-builder/scratch"
 BUILDER_HOME = "/Users/agent-builder"
-HOST_HOME = "/Users/shyamsivakumar"
+USERS_ROOT = os.path.dirname(BUILDER_HOME)
 GIT_BIN = "/usr/bin/git"
 PS_BIN = "/bin/ps"
 SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec"
@@ -109,7 +109,7 @@ def build_seatbelt_profile(
     scratch,
     allow_checkout_write=True,
     allow_git_exec=True,
-    host_home=HOST_HOME,
+    host_home=USERS_ROOT,
     builder_home=BUILDER_HOME,
 ):
     cli_state_dirs = [
