@@ -283,6 +283,9 @@ export function resolveRepoRoot(startDir?: string): string {
   }
   for (let cur = path.resolve(startDir ?? process.cwd()); ; cur = path.dirname(cur)) { if (hasCoordConfig(cur)) return cur; if (path.dirname(cur) === cur) break }
   const metaDir = typeof import.meta.dir === "string" ? import.meta.dir : ""; if (metaDir && !metaDir.startsWith("/$bunfs")) { const c = path.resolve(metaDir, "..", "..", ".."); if (hasCoordConfig(c)) return c }
+  if (!startDir) {
+    try { const rec: unknown = JSON.parse(readFileSync(path.join(DEFAULT_STATE_DIR, "coordinator-installation.json"), "utf8")); if (isRecord(rec) && typeof rec.checkout === "string" && hasCoordConfig(rec.checkout)) return rec.checkout } catch {}
+  }
   return path.resolve(startDir ?? process.cwd())
 }
 export function resolveConfigPath(filename: string, repoRoot?: string): string {

@@ -458,7 +458,7 @@ export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
 const escapeXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")
 
 /** Render a launchd XML plist for `dev.coordinator.v2.tick`, `dev.coordinator.acp-supervisor`, or `dev.coordinator.watchdog`. */
-export function renderLaunchdPlist(label: typeof V2_TICK_LABEL | typeof ACP_SUPERVISOR_LABEL | typeof WATCHDOG_LABEL, home: string, intervalSeconds?: number): string {
+export function renderLaunchdPlist(label: typeof V2_TICK_LABEL | typeof ACP_SUPERVISOR_LABEL | typeof WATCHDOG_LABEL, home: string, intervalSeconds?: number, checkout?: string): string {
   const resolved = path.resolve(home), isTick = label === V2_TICK_LABEL, isWd = label === WATCHDOG_LABEL
   const logPath = escapeXml(path.join(resolved, "Library", "Logs", "coordinator", isTick ? "v2-tick.log" : isWd ? "watchdog.log" : "acp-supervisor.log"))
   const pathEnv = escapeXml(`${path.join(resolved, ".local", "bin")}:${path.join(resolved, ".bun", "bin")}:/opt/homebrew/bin:/usr/bin:/bin`)
@@ -468,7 +468,8 @@ export function renderLaunchdPlist(label: typeof V2_TICK_LABEL | typeof ACP_SUPE
     '<?xml version="1.0" encoding="UTF-8"?>', '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">', "<dict>", `  <key>Label</key>`, `  <string>${label}</string>`, "  <key>ProgramArguments</key>", "  <array>",
     `    <string>${escapeXml(bin)}</string>`, `    <string>${isTick ? "tick" : isWd ? "watchdog" : "acp-serve"}</string>`, "  </array>", ...sched,
-    "  <key>RunAtLoad</key>", "  <true/>", "  <key>EnvironmentVariables</key>", "  <dict>", `    <key>HOME</key>\n    <string>${escapeXml(resolved)}</string>`, `    <key>PATH</key>\n    <string>${pathEnv}</string>`, "  </dict>",
+    "  <key>RunAtLoad</key>", "  <true/>", "  <key>EnvironmentVariables</key>", "  <dict>", `    <key>HOME</key>\n    <string>${escapeXml(resolved)}</string>`, `    <key>PATH</key>\n    <string>${pathEnv}</string>`,
+    ...(checkout ? [`    <key>COORD_ROOT</key>\n    <string>${escapeXml(path.resolve(checkout))}</string>`] : []), "  </dict>",
     `  <key>StandardOutPath</key>\n  <string>${logPath}</string>`, `  <key>StandardErrorPath</key>\n  <string>${logPath}</string>`, "</dict>", "</plist>", ""
   ].join("\n")
 }
@@ -495,9 +496,9 @@ export async function installCoordinator(opts: InstallOptions): Promise<InstallR
   const m1Src = path.join(checkout, "scripts", "emit_m1_health.py"), m1Link = path.join(home, ".local", "bin", "emit-m1-health"), hasM1 = (await stat(m1Src).catch(() => null))?.isFile() ?? false
   const launchDir = path.join(home, "Library", "LaunchAgents"), m1Plist = path.join(launchDir, `${M1_HEALTH_LABEL}.plist`), receiptPath = path.join(home, ".local", "state", "coordinator", RECEIPT_FILENAME)
   const plists = [
-    { label: V2_TICK_LABEL, path: path.join(launchDir, `${V2_TICK_LABEL}.plist`), content: renderLaunchdPlist(V2_TICK_LABEL, home, opts.intervalSeconds) },
-    { label: ACP_SUPERVISOR_LABEL, path: path.join(launchDir, `${ACP_SUPERVISOR_LABEL}.plist`), content: renderLaunchdPlist(ACP_SUPERVISOR_LABEL, home) },
-    { label: WATCHDOG_LABEL, path: path.join(launchDir, `${WATCHDOG_LABEL}.plist`), content: renderLaunchdPlist(WATCHDOG_LABEL, home) }
+    { label: V2_TICK_LABEL, path: path.join(launchDir, `${V2_TICK_LABEL}.plist`), content: renderLaunchdPlist(V2_TICK_LABEL, home, opts.intervalSeconds, checkout) },
+    { label: ACP_SUPERVISOR_LABEL, path: path.join(launchDir, `${ACP_SUPERVISOR_LABEL}.plist`), content: renderLaunchdPlist(ACP_SUPERVISOR_LABEL, home, undefined, checkout) },
+    { label: WATCHDOG_LABEL, path: path.join(launchDir, `${WATCHDOG_LABEL}.plist`), content: renderLaunchdPlist(WATCHDOG_LABEL, home, undefined, checkout) }
   ] as const
   const base = { dryRun, verifyOnly, sourceBinary, currentLink, binLink, ...(hasM1 ? { m1HealthLink: m1Link } : {}), receiptPath, plists: plists.map((p) => p.path), launchctlReloaded: false, reloadedLabels: [] as Array<string> }
   if (verifyOnly) {

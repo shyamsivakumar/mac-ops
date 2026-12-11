@@ -337,10 +337,12 @@ describe("installCoordinator and renderLaunchdPlist", () => {
     expect(tickPlist).toContain(V2_TICK_LABEL)
     expect(tickPlist).toContain("<string>tick</string>")
     expect(tickPlist).toContain("<integer>45</integer>")
-    const acpPlist = renderLaunchdPlist(ACP_SUPERVISOR_LABEL, home)
+    const acpPlist = renderLaunchdPlist(ACP_SUPERVISOR_LABEL, home, undefined, checkout)
     expect(acpPlist).toContain(ACP_SUPERVISOR_LABEL)
     expect(acpPlist).toContain("<string>acp-serve</string>")
     expect(acpPlist).toContain("<key>KeepAlive</key>")
+    expect(acpPlist).toContain("<key>COORD_ROOT</key>")
+    expect(acpPlist).toContain(checkout)
 
     const dry = await installCoordinator({ checkout, home, dryRun: true, now: 1_700_000_000 })
     expect(dry.ok).toBe(true)
