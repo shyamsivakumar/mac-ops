@@ -251,6 +251,13 @@ describe("CLI smoke tests via runCli", () => {
     expect(unknown.stderr).toContain("unknown command")
   })
 
+  test("coord score --json --help prints usage", async () => {
+    const { runCli } = await import("../src/cli")
+    const help = await Effect.runPromise(runCli(["score", "--json", "--help"]))
+    expect(help.code).toBe(0)
+    expect(help.stdout).toMatch(/^  coord score .*\[--json\]/m)
+  })
+
   test("version, check --dry-run, score, improve --dry-run, and install --dry-run", async () => {
     const { runCli } = await import("../src/cli")
     const ver = await Effect.runPromise(runCli(["version", "--json"]))

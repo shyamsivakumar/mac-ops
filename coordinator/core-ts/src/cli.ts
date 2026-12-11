@@ -24,7 +24,7 @@ const CMD_FLAGS: Record<string, FlagSpec> = {
   tick: flagSpec(["--dry-run", "--json"], ["--journal", "--state-dir", "--now", "--repo"]),
   "acp-serve": flagSpec([], ["--state-dir", "--log-dir", "--journal-dir", "--journal", "--config", "--poll-interval"]),
   check: flagSpec(["--full", "--dry-run", "--json"], ["--proof", "--repo"]),
-  score: flagSpec(["--json", "--gh"], ["--since", "--day", "--journal", "--now", "--repo"]),
+  score: flagSpec(["--json", "--gh", "--help", "-h"], ["--since", "--day", "--journal", "--now", "--repo"]),
   improve: flagSpec(["--daily", "--dry-run", "--json"], ["--since", "--day", "--journal", "--now", "--repo"]),
   watchdog: flagSpec(["--dry-run", "--json"], ["--home", "--journal", "--now", "--max-stale-ms"]),
   replay: flagSpec(["--json"], ["--days", "--journal", "--now"]),
@@ -157,6 +157,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       } catch (err) { return { code: 1, stderr: `coord check: ${errStr(err)}` } }
     }
     if (cmd === "score" || cmd === "improve") {
+      if (p.bools.has("--help") || p.bools.has("-h")) return { code: 0, stdout: helpText() }
       const pNow = optNum(p.vals["--now"], "--now"); if (pNow.err) return { code: 1, stderr: `coord ${cmd}: ${pNow.err}` }
       const nowMs = pNow.val ?? Date.now(), journalDir = p.vals["--journal"] ?? DEFAULT_JOURNAL_DIR, repoRoot = resolveRepoRoot()
       const since = p.vals["--since"] ?? (cmd === "improve" && p.bools.has("--daily") ? "1d" : "14d"), day = p.vals["--day"]
