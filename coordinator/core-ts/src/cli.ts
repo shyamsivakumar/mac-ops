@@ -84,7 +84,7 @@ const helpText = () => [
   "  coord tick [--dry-run] [--json] [--journal <p>] [--state-dir <p>] [--repo <owner/repo>] [--now <ms>]",
   "  coord acp-serve [--state-dir <p>] [--log-dir <p>] [--journal-dir <p>] [--journal <p>] [--config <p>] [--poll-interval <ms>]",
   "  coord check [--full] [--dry-run] [--proof <p>] [--repo <p>] [--json]",
-  "  coord score [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--json]",
+  "  coord score [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--gh] [--json]",
   "  coord improve [--daily] [--dry-run] [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--json]",
   "  coord watchdog [--home <p>] [--journal <p>] [--now <ms>] [--max-stale-ms <ms>] [--dry-run] [--json]",
   "  coord replay [--days 7] [--journal <p>] [--now <ms>] [--json]",
@@ -101,6 +101,10 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     const [cmd, ...rest] = argv
     if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return { code: 0, stdout: helpText() }
     if (cmd === "ticket") return yield* Effect.promise(() => runTicketCli(rest))
+    const spec = Object.hasOwn(CMD_FLAGS, cmd) ? CMD_FLAGS[cmd] : undefined
+    if ((spec || cmd === "ui-evidence") && rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+      return { code: 0, stdout: helpText() }
+    }
     if (cmd === "ui-evidence") {
       const [sub, ...sr] = rest, uiSpec = sub ? UI_EVIDENCE_FLAGS[sub] : undefined
       if (!uiSpec) return { code: 1, stderr: "coord ui-evidence: expected <record|verify>" }
@@ -116,7 +120,7 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
       try { const m = recordUiManifest(dir, { repo, head, entries: p.pos.map((e) => { const [rel = "", vp = "", rt = ""] = e.split(",", 3); return [rel, vp, rt] as const }) }); return { code: 0, stdout: json ? JSON.stringify(m, null, 2) : `recorded ${m.screenshots.length} screenshot(s)` } }
       catch (err) { return { code: 1, stderr: `coord ui-evidence record: ${errStr(err)}` } }
     }
-    const spec = CMD_FLAGS[cmd]; if (!spec) return { code: 1, stderr: `coord: unknown command ${cmd}` }
+    if (!spec) return { code: 1, stderr: `coord: unknown command ${cmd}` }
     const p = parseArgs(rest, spec), json = p.bools.has("--json"), dryRun = p.bools.has("--dry-run"); if (p.error) return { code: 1, stderr: `coord ${cmd}: ${p.error}` }
     if (cmd === "version" || cmd === "--version") return { code: 0, stdout: json ? JSON.stringify({ version: CLI_VERSION, schema_version: JOURNAL_SCHEMA_VERSION }) : `coord ${CLI_VERSION} (schema v${JOURNAL_SCHEMA_VERSION})` }
     if (cmd === "status") {
