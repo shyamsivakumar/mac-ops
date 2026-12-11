@@ -1385,4 +1385,81 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     const tJson = JSON.parse(readFileSync(path.join(cfgDir, "tickets.json"), "utf8")) as Record<string, unknown>
     expect(tJson.selfRepo).toBe("octo/init-repo")
   })
+
+  test("fix run_started clears completedBuilders and decision_answered resets fixRounds", () => {
+    const t0 = 1_700_000_000_000
+    const s1 = foldState([
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "run_started", actor: "tick", repo: "o/r", ticket: 9, runner: "codex", attempt: "b1", kind: "build" },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 1000, event: "run_ended", actor: "acp-supervisor", repo: "o/r", ticket: 9, head: HEAD_A, runner: "codex", attempt: "b1", kind: "build", data: { outcome: "finished", checkout: "/tmp/co" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 2000, event: "run_started", actor: "tick", repo: "o/r", ticket: 9, head: HEAD_A, runner: "codex", attempt: "f1", kind: "fix" },
+    ], t0 + 3000)
+    expect(s1.completedBuilders.size).toBe(0)
+    expect(s1.fixRounds.get("o/r#9")).toBe(1)
+    expect(decideTick(s1, { nowMs: t0 + 3000, headroomOk: true, issues: [] }).some((a) => a.kind === "run_gate")).toBe(false)
+
+    const s2 = foldFrom(s1, [
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 4000, event: "decision_opened", actor: "tick", repo: "o/r", ticket: 9, head: HEAD_A, kind: "needs_you", data: { id: "o/r#9", reason: "gate_failed_after_fix" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 5000, event: "decision_answered", actor: "human", repo: "o/r", ticket: 9, data: { id: "o/r#9" } },
+    ], t0 + 5000)
+    expect(s2.fixRounds.get("o/r#9")).toBeUndefined()
+    expect(s2.completedBuilders.size).toBe(0)
+  })
+
+  test("ensureCachedNodeModules supports bun.lock with read-only cache and warm hit", async () => {
+    const cacheRoot = makeTmp("bun-nm-cache-")
+    const pkg1 = makeTmp("bun-pkg1-"), pkg2 = makeTmp("bun-pkg2-")
+    const bunLock = '{"lockfileVersion":1,"workspaces":{"":{}}}\n'
+    writeFileSync(path.join(pkg1, "package.json"), '{"name":"core","private":true}\n')
+    writeFileSync(path.join(pkg1, "bun.lock"), bunLock)
+    writeFileSync(path.join(pkg2, "package.json"), '{"name":"core","private":true}\n')
+    writeFileSync(path.join(pkg2, "bun.lock"), bunLock)
+
+    const calls: Array<Array<string>> = []
+    const mockBunInstall = async (argv: ReadonlyArray<string>, o?: { cwd?: string }) => {
+      calls.push([...argv])
+      expect(argv).toEqual(["bun", "install", "--frozen-lockfile"])
+      if (o?.cwd) {
+        mkdirSync(path.join(o.cwd, "node_modules", "effect"), { recursive: true })
+        writeFileSync(path.join(o.cwd, "node_modules", "effect", "index.js"), "export {}\n")
+      }
+      return { code: 0, stdout: "installed", stderr: "" }
+    }
+
+    const r1 = await ensureCachedNodeModules({ packageDir: pkg1, cacheRoot, arch: "arm64", exec: mockBunInstall })
+    expect(r1.ok).toBe(true)
+    expect(r1.hit).toBe(false)
+    expect(calls).toHaveLength(1)
+    expect(lstatSync(path.join(pkg1, "node_modules")).isSymbolicLink()).toBe(true)
+    expect(() => writeFileSync(path.join(pkg1, "node_modules", "ro.txt"), "x")).toThrow()
+
+    const r2 = await ensureCachedNodeModules({ packageDir: pkg2, cacheRoot, arch: "arm64", exec: mockBunInstall })
+    expect(r2.ok).toBe(true)
+    expect(r2.hit).toBe(true)
+    expect(r2.key).toBe(r1.key)
+    expect(calls).toHaveLength(1)
+  })
+
+  test("runTick respects live .tick.lock and recovers stale .tick.lock", async () => {
+    const jDir = makeTmp("tick-lock-j-"), sDir = makeTmp("tick-lock-s-"), repoRoot = makeTmp("tick-lock-r-")
+    const lockDir = path.join(sDir, ".tick.lock")
+    mkdirSync(lockDir, { recursive: true })
+    writeFileSync(path.join(lockDir, "pid"), `${process.pid}\n`)
+    const locked = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, maxLoad: 10_000,
+      issues: [{ repo: "o/r", number: 1, title: "A", body: "B", labels: ["stage:todo"] }],
+    })
+    expect(locked.notes).toContain("tick_locked")
+    expect(locked.admitted).toEqual([])
+    expect(existsSync(lockDir)).toBe(true)
+
+    writeFileSync(path.join(lockDir, "pid"), "999999\n")
+    const recovered = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, maxLoad: 10_000,
+      issues: [{ repo: "o/r", number: 1, title: "A", body: "B", labels: ["stage:todo"] }],
+      launchRunner: async () => ({ ok: true }),
+    })
+    expect(recovered.notes).not.toContain("tick_locked")
+    expect(recovered.admitted).toEqual(["o/r#1"])
+    expect(existsSync(lockDir)).toBe(false)
+  })
 })

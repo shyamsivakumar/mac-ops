@@ -206,8 +206,10 @@ export function parseBuilderReply(raw: string | null | undefined): BuilderReply 
   const text = typeof raw === "string" ? raw.trim() : ""
   if (!text) return { kind: "unparseable" }
   const lines = splitLines(text).map((l) => l.trim()).filter(Boolean)
-  const last = (lines[lines.length - 1] ?? "").replace(/`[^`]*`/g, "")
-  const reason = /BLOCKED_ENV:[ \t]*(.+)$/i.exec(last)?.[1]?.trim()
+  const last = lines[lines.length - 1] ?? ""
+  const masked = last.replace(/`[^`]*`/g, (s) => " ".repeat(s.length))
+  const m = /BLOCKED_ENV:[ \t]*/i.exec(masked)
+  const reason = m ? last.slice(m.index + m[0].length).trim() : ""
   return reason ? { kind: "blocked", reason } : { kind: "done", text }
 }
 

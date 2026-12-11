@@ -138,32 +138,33 @@ async function defaultHostCheck(worktree: string, repoRoot: string, repo?: strin
   return { command: "coord check", exitCode: suite.ok ? 0 : 1, output: suite.checks.map((c) => `[${c.status}] ${c.name}: ${c.detail}`).join("\n") }
 }
 
-/** Lockfile-keyed node_modules cache built strictly via `npm ci --prefer-offline --no-audit --no-fund` and symlinked read-only. */
+/** Lockfile-keyed node_modules cache built strictly via `npm ci` or `bun install --frozen-lockfile` and symlinked read-only. */
 export async function ensureCachedNodeModules(opts: EnsureNodeModulesOptions): Promise<EnsureNodeModulesResult> {
-  const pkgDir = path.resolve(opts.packageDir), lockPath = path.join(pkgDir, "package-lock.json"), lockBytes = await readFile(lockPath).catch(() => null)
-  if (!lockBytes) return { ok: true, hit: false, key: null }
-  const lockfileSha256 = sha256Hex(lockBytes), nodeVersion = opts.nodeVersion ?? process.versions.node ?? "", arch = opts.arch ?? process.arch
-  const key = sha256Hex(JSON.stringify({ v: 1, lockfileSha256, nodeVersion, arch })), cacheRoot = path.resolve(opts.cacheRoot ?? sOpt(process.env.COORD_NODE_MODULES_CACHE_DIR) ?? DEFAULT_NODE_MODULES_CACHE_DIR)
-  const entryDir = path.join(cacheRoot, key), cacheDir = path.join(entryDir, "node_modules"), readyPath = path.join(entryDir, ".ready"), targetNm = path.join(pkgDir, "node_modules"), exec = opts.exec ?? execCmd
+  const pkgDir = path.resolve(opts.packageDir), npmLock = await readFile(path.join(pkgDir, "package-lock.json")).catch(() => null), bunLock = npmLock ? null : await readFile(path.join(pkgDir, "bun.lock")).catch(() => null)
+  const lockBytes = npmLock ?? bunLock; if (!lockBytes) return { ok: true, hit: false, key: null }
+  const isBun = !npmLock, lockName = isBun ? "bun.lock" : "package-lock.json", lockfileSha256 = sha256Hex(lockBytes), arch = opts.arch ?? process.arch
+  const key = sha256Hex(JSON.stringify(isBun ? { v: 1, lockName, lockfileSha256, bunVersion: process.versions.bun ?? "", arch } : { v: 1, lockfileSha256, nodeVersion: opts.nodeVersion ?? process.versions.node ?? "", arch }))
+  const cacheRoot = path.resolve(opts.cacheRoot ?? sOpt(process.env.COORD_NODE_MODULES_CACHE_DIR) ?? DEFAULT_NODE_MODULES_CACHE_DIR), entryDir = path.join(cacheRoot, key), cacheDir = path.join(entryDir, "node_modules"), readyPath = path.join(entryDir, ".ready"), targetNm = path.join(pkgDir, "node_modules"), exec = opts.exec ?? execCmd
   const linkCached = async () => { const lst = await lstat(targetNm).catch(() => null); if (lst?.isSymbolicLink() && (await readlink(targetNm).catch(() => "")) === cacheDir) return; if (lst) await rm(targetNm, { recursive: true, force: true }); await symlink(cacheDir, targetNm, "dir") }
   if (existsSync(readyPath) && existsSync(cacheDir)) { await linkCached(); return { ok: true, hit: true, key, cachePath: cacheDir } }
+  const installCmd = isBun ? ["bun", "install", "--frozen-lockfile"] : ["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"]
   await mkdir(cacheRoot, { recursive: true }); const stageDir = path.join(cacheRoot, `.stage-${key.slice(0, 12)}-${crypto.randomUUID().slice(0, 8)}`); await mkdir(stageDir, { recursive: true })
   try {
-    for (const f of ["package.json", ".npmrc"]) if (existsSync(path.join(pkgDir, f))) await copyFile(path.join(pkgDir, f), path.join(stageDir, f))
-    await copyFile(lockPath, path.join(stageDir, "package-lock.json"))
-    const ci = await exec(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"], { cwd: stageDir }), stagedNm = path.join(stageDir, "node_modules")
+    for (const f of ["package.json", isBun ? "bunfig.toml" : ".npmrc"]) if (existsSync(path.join(pkgDir, f))) await copyFile(path.join(pkgDir, f), path.join(stageDir, f))
+    await copyFile(path.join(pkgDir, lockName), path.join(stageDir, lockName))
+    const ci = await exec(installCmd, { cwd: stageDir }), stagedNm = path.join(stageDir, "node_modules")
     if (ci.code === 0 && existsSync(stagedNm)) {
       await mkdir(entryDir, { recursive: true })
       if (!existsSync(readyPath)) {
         try { await rename(stagedNm, cacheDir) } catch { if (!existsSync(cacheDir)) throw new Error("failed to move cached node_modules") }
         if (opts.readOnly !== false) await chmod(cacheDir, 0o555).catch(() => undefined)
-        await atomicWrite(readyPath, `${JSON.stringify({ v: 1, key, lockfileSha256, nodeVersion, arch, createdAt: Date.now() })}\n`, 0o644)
+        await atomicWrite(readyPath, `${JSON.stringify({ v: 1, key, lockName, lockfileSha256, arch, createdAt: Date.now() })}\n`, 0o644)
       }
       await linkCached(); return { ok: true, hit: false, key, cachePath: cacheDir }
     }
   } catch {} finally { await rm(stageDir, { recursive: true, force: true }).catch(() => undefined) }
   const lst = await lstat(targetNm).catch(() => null); if (lst?.isSymbolicLink()) await unlink(targetNm).catch(() => undefined)
-  const fb = await exec(["npm", "ci", "--prefer-offline", "--no-audit", "--no-fund"], { cwd: pkgDir })
+  const fb = await exec(installCmd, { cwd: pkgDir })
   return { ok: fb.code === 0, hit: false, key, fallback: true, ...(fb.code !== 0 ? { error: fb.stderr || fb.stdout } : {}) }
 }
 
@@ -172,7 +173,7 @@ export async function runCachedHostCheck(worktree: string, repoRoot: string, opt
   const receiptsDir = opts?.receiptsDir ?? sOpt(process.env.COORD_CHECK_RECEIPTS_DIR) ?? path.join(opts?.stateDir ?? DEFAULT_STATE_DIR, "check-receipts")
   const cacheKey = await computeCheckCacheKey(worktree, repoRoot, opts?.cacheKeyOpts)
   if (cacheKey) { const rec = await readCheckReceipt(cacheKey, receiptsDir); if (rec) return { command: rec.command, exitCode: rec.exitCode, output: rec.output, cached: true, cacheKey } }
-  if (!opts?.skipNodeModulesCache) for (const sub of ["", "bot1"]) { const dir = sub ? path.join(worktree, sub) : worktree; if (existsSync(path.join(dir, "package-lock.json"))) await ensureCachedNodeModules({ packageDir: dir, cacheRoot: opts?.nodeModulesCacheDir }).catch(() => undefined) }
+  if (!opts?.skipNodeModulesCache) for (const sub of ["", "bot1", "coordinator/core-ts"]) { const dir = sub ? path.join(worktree, sub) : worktree; if (existsSync(path.join(dir, "package-lock.json")) || existsSync(path.join(dir, "bun.lock"))) await ensureCachedNodeModules({ packageDir: dir, cacheRoot: opts?.nodeModulesCacheDir }).catch(() => undefined) }
   const t0 = performance.now(), res = await (opts?.runCheck ?? defaultHostCheck)(worktree, repoRoot), elapsedMs = Math.round(performance.now() - t0)
   if (cacheKey) await writeCheckReceipt({ v: 1, key: cacheKey, command: res.command, exitCode: res.exitCode, output: res.output, elapsedMs, recordedAt: Date.now() }, receiptsDir).catch(() => undefined)
   return { ...res, cached: false, cacheKey }
@@ -197,7 +198,7 @@ export async function withWarmCheckWorktree<T>(opts: WarmWorktreeOptions, fn: (w
         const inside = await exec(["git", "-C", warmWt, "rev-parse", "--is-inside-work-tree"]), wc = inside.code === 0 && inside.stdout.trim() === "true" ? await exec(["git", "-C", warmWt, "rev-parse", "--git-common-dir"]) : { code: 1, stdout: "", stderr: "" }
         let wtCommon: string | null = null; if (wc.code === 0 && wc.stdout.trim()) try { wtCommon = realpathSync(path.resolve(warmWt, wc.stdout.trim())) } catch { wtCommon = null }
         if (expectedCommon && wtCommon === expectedCommon) {
-          const r = await exec(["git", "-C", warmWt, "reset", "--hard"]), c = r.code === 0 ? await exec(["git", "-C", warmWt, "checkout", "--detach", "--force", expectedCommit]) : r, cln = c.code === 0 ? await exec(["git", "-C", warmWt, "clean", "-fdx", "-e", "node_modules", "-e", "bot1/node_modules"]) : c
+          const r = await exec(["git", "-C", warmWt, "reset", "--hard"]), c = r.code === 0 ? await exec(["git", "-C", warmWt, "checkout", "--detach", "--force", expectedCommit]) : r, cln = c.code === 0 ? await exec(["git", "-C", warmWt, "clean", "-fdx", "-e", "node_modules", "-e", "bot1/node_modules", "-e", "coordinator/core-ts/node_modules"]) : c
           if (cln.code === 0) prepared = true; else fallbackReason = "warm_reset_failed"
         } else fallbackReason = "warm_corrupt_worktree"
       } else { await exec(["git", "-C", checkout, "worktree", "prune"]); const add = await exec(["git", "-C", checkout, "worktree", "add", "--detach", warmWt, expectedCommit]); if (add.code === 0) prepared = true; else fallbackReason = "warm_add_failed" }
@@ -430,29 +431,38 @@ export async function executeTick(
 /** 3-stage coordinator tick: (1) state + invariants + lease expiry + headroom, (2) admit todo -> sandbox builder, (3) check + blind gate -> merge/fix/needs-you. */
 export async function runTick(opts: TickOptions = {}): Promise<TickResult> {
   const nowMs = opts.nowMs ?? Date.now(), dryRun = Boolean(opts.dryRun), journalDir = opts.journalDir ?? DEFAULT_JOURNAL_DIR, stateDir = opts.stateDir ?? DEFAULT_STATE_DIR, repoRoot = opts.repoRoot ?? resolveRepoRoot()
-  const cfg = loadTicketRepos(repoRoot, opts.repo), repoCfgMap = new Map(cfg.repos.map((r) => [r.repo, r])), gh = opts.gh ?? defaultGh, maxConcurrent = opts.maxConcurrent ?? Math.min(4, cfg.maxLiveThreads ?? 2), leaseTtlMs = opts.leaseTtlMs ?? 900_000
-  const jr = await readJournal(journalDir).catch(() => ({ events: [] as Array<CoordEvent>, unknown: [], unreadable: 0 })), state = foldState(jr.events, nowMs), headroom = checkHostLoadHeadroom(opts.maxLoad), issueMap = new Map<string, TicketIssue>()
-  const issues: Array<TicketIssue> = opts.issues ? [...opts.issues] : [], notes: Array<string> = []
-  if (headroom.ok && !opts.issues) {
-    const repoResults = await Promise.all(cfg.repos.map(async (rc) => {
-      const res = await gh(["issue", "list", "-R", rc.repo, "--label", "stage:todo", "--state", "open", "--json", "number,title,body,labels,url", "--limit", "50"])
-      if (res.code !== 0) return { issues: [] as Array<TicketIssue>, note: `gh issue list failed (${rc.repo}: ${res.code})` }
-      const parsed: Array<TicketIssue> = []; try { const raw: unknown = JSON.parse(res.stdout); if (Array.isArray(raw)) for (const r of raw) if (isRecord(r)) parsed.push({ repo: rc.repo, number: Number(r.number), title: String(r.title ?? ""), body: String(r.body ?? ""), labels: Array.isArray(r.labels) ? r.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : String(l))) : [], url: sOpt(r.url) }) } catch {}
-      return { issues: parsed, note: null as string | null }
-    }))
-    for (const rr of repoResults) { issues.push(...rr.issues); if (rr.note) notes.push(rr.note) }
-  } else if (!headroom.ok) notes.push("headroom_exceeded: skipped stage 2 admissions")
-  for (const iss of issues) issueMap.set(`${iss.repo}#${iss.number}`, iss)
-  const obs: TickObservation = { nowMs, headroomOk: headroom.ok, issues, ...(opts.runningBinarySha !== undefined ? { runningBinarySha: opts.runningBinarySha } : {}), ...(opts.receiptBinarySha !== undefined ? { receiptBinarySha: opts.receiptBinarySha } : {}), ...(opts.prevPrefixHash !== undefined ? { prevPrefixHash: opts.prevPrefixHash } : {}) }
-  const actions = decideTick(state, obs, { maxConcurrent, maxAttempts: opts.maxAttempts, runners: opts.runners })
-  const res = await executeTick(state, actions, obs, { opts, gh, repoRoot, stateDir, repoCfgMap, issueMap, leaseTtlMs, journalEvents: jr.events, maxConcurrent })
-  res.notes.unshift(...notes)
-  const lastTickEnd = jr.events.reduce((mx, e) => (e.event === "tick_ended" ? Math.max(mx, toMs(e.ts)) : mx), -Infinity)
-  if (!dryRun && (res.emitted.length > 0 || nowMs - lastTickEnd >= 300_000)) {
-    res.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "tick_ended", actor: "tick", data: { admitted: res.admitted.length, completed: res.completed.length, decisions: res.decisionsOpened.length } })
-    await appendEvents(journalDir, res.emitted, nowMs)
+  const lockDir = path.join(stateDir, ".tick.lock"), tryLock = async () => { try { await mkdir(lockDir); await writeFile(path.join(lockDir, "pid"), `${process.pid}\n`, "utf8"); return true } catch { return false } }
+  let locked = false
+  if (!dryRun) {
+    await mkdir(stateDir, { recursive: true }); locked = await tryLock()
+    if (!locked) { const pid = Number.parseInt((await readFile(path.join(lockDir, "pid"), "utf8").catch(() => "")).trim(), 10), st = await stat(lockDir).catch(() => null); if (Number.isInteger(pid) ? !isPidAlive(pid) : Boolean(st && Date.now() - st.mtimeMs > 2000)) { await rm(lockDir, { recursive: true, force: true }).catch(() => undefined); locked = await tryLock() } }
+    if (!locked) return { ok: true, dryRun, nowMs, headroomOk: true, expired: 0, admitted: [], completed: [], emitted: [], decisionsOpened: [], notes: ["tick_locked"] }
   }
-  return { ok: res.ok, dryRun, nowMs, headroomOk: headroom.ok, expired: res.expired, admitted: res.admitted, completed: res.completed, emitted: res.emitted, decisionsOpened: res.decisionsOpened, notes: res.notes }
+  try {
+    const cfg = loadTicketRepos(repoRoot, opts.repo), repoCfgMap = new Map(cfg.repos.map((r) => [r.repo, r])), gh = opts.gh ?? defaultGh, maxConcurrent = opts.maxConcurrent ?? Math.min(4, cfg.maxLiveThreads ?? 2), leaseTtlMs = opts.leaseTtlMs ?? 900_000
+    const jr = await readJournal(journalDir).catch(() => ({ events: [] as Array<CoordEvent>, unknown: [], unreadable: 0 })), state = foldState(jr.events, nowMs), headroom = checkHostLoadHeadroom(opts.maxLoad), issueMap = new Map<string, TicketIssue>()
+    const issues: Array<TicketIssue> = opts.issues ? [...opts.issues] : [], notes: Array<string> = []
+    if (headroom.ok && !opts.issues) {
+      const repoResults = await Promise.all(cfg.repos.map(async (rc) => {
+        const res = await gh(["issue", "list", "-R", rc.repo, "--label", "stage:todo", "--state", "open", "--json", "number,title,body,labels,url", "--limit", "50"])
+        if (res.code !== 0) return { issues: [] as Array<TicketIssue>, note: `gh issue list failed (${rc.repo}: ${res.code})` }
+        const parsed: Array<TicketIssue> = []; try { const raw: unknown = JSON.parse(res.stdout); if (Array.isArray(raw)) for (const r of raw) if (isRecord(r)) parsed.push({ repo: rc.repo, number: Number(r.number), title: String(r.title ?? ""), body: String(r.body ?? ""), labels: Array.isArray(r.labels) ? r.labels.map((l) => (isRecord(l) ? String(l.name ?? "") : String(l))) : [], url: sOpt(r.url) }) } catch {}
+        return { issues: parsed, note: null as string | null }
+      }))
+      for (const rr of repoResults) { issues.push(...rr.issues); if (rr.note) notes.push(rr.note) }
+    } else if (!headroom.ok) notes.push("headroom_exceeded: skipped stage 2 admissions")
+    for (const iss of issues) issueMap.set(`${iss.repo}#${iss.number}`, iss)
+    const obs: TickObservation = { nowMs, headroomOk: headroom.ok, issues, ...(opts.runningBinarySha !== undefined ? { runningBinarySha: opts.runningBinarySha } : {}), ...(opts.receiptBinarySha !== undefined ? { receiptBinarySha: opts.receiptBinarySha } : {}), ...(opts.prevPrefixHash !== undefined ? { prevPrefixHash: opts.prevPrefixHash } : {}) }
+    const actions = decideTick(state, obs, { maxConcurrent, maxAttempts: opts.maxAttempts, runners: opts.runners })
+    const res = await executeTick(state, actions, obs, { opts, gh, repoRoot, stateDir, repoCfgMap, issueMap, leaseTtlMs, journalEvents: jr.events, maxConcurrent })
+    res.notes.unshift(...notes)
+    const lastTickEnd = jr.events.reduce((mx, e) => (e.event === "tick_ended" ? Math.max(mx, toMs(e.ts)) : mx), -Infinity)
+    if (!dryRun && (res.emitted.length > 0 || nowMs - lastTickEnd >= 300_000)) {
+      res.emitted.push({ v: JOURNAL_SCHEMA_VERSION, ts: nowMs, event: "tick_ended", actor: "tick", data: { admitted: res.admitted.length, completed: res.completed.length, decisions: res.decisionsOpened.length } })
+      await appendEvents(journalDir, res.emitted, nowMs)
+    }
+    return { ok: res.ok, dryRun, nowMs, headroomOk: headroom.ok, expired: res.expired, admitted: res.admitted, completed: res.completed, emitted: res.emitted, decisionsOpened: res.decisionsOpened, notes: res.notes }
+  } finally { if (locked) await rm(lockDir, { recursive: true, force: true }).catch(() => undefined) }
 }
 
 const escapeXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;")

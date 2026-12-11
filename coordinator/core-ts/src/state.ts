@@ -123,7 +123,7 @@ function applyEvent(m: MutableState, ev: CoordEvent, hist: Set<string>): void {
     else m.leases.delete(target)
   } else if (ev.event === "run_started") {
     m.runs.set(sOpt(ev.attempt) ?? sOpt(ev.thread) ?? `${repoKey}:${ev.ts}`, ev)
-    if (ev.kind === "fix") { m.fixRounds.set(repoKey, (m.fixRounds.get(repoKey) ?? 0) + 1); if (ev.repo && ev.ticket != null) clearMatching(m.unhandledVerdicts, { ...ev, head: null, pr: null }) }
+    if (ev.kind === "fix") { m.fixRounds.set(repoKey, (m.fixRounds.get(repoKey) ?? 0) + 1); if (ev.repo && ev.ticket != null) { clearMatching(m.completedBuilders, { ...ev, head: null, pr: null }); clearMatching(m.unhandledVerdicts, { ...ev, head: null, pr: null }) } }
     if (ev.kind === "gate" && headKey) { m.completedBuilders.delete(headKey); m.inFlightGates.add(headKey) }
     if (!key) return
     if (ev.kind === "gate" && (prev?.kind === "awaiting_gate" || ev.head)) {
@@ -167,7 +167,8 @@ function applyEvent(m: MutableState, ev: CoordEvent, hist: Set<string>): void {
     m.decisions.set(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey, ev); clearMatching(m.completedBuilders, ev); clearMatching(m.unhandledVerdicts, ev)
     if (key) setTicket(m, key, { kind: "needs_you", reason: sOpt(d.reason) ?? "decision_opened", head: ev.head ?? (prev && "head" in prev ? prev.head : null), pr: ev.pr ?? (prev && "pr" in prev ? prev.pr : null), attempts: prevAttempts })
   } else if (ev.event === "decision_answered") {
-    m.decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey)
+    m.decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey); m.fixRounds.delete(repoKey)
+    if (key) { m.fixRounds.delete(key); if (ev.repo && ev.ticket != null) { clearMatching(m.completedBuilders, { ...ev, head: null, pr: null }); clearMatching(m.unhandledVerdicts, { ...ev, head: null, pr: null }) } }
     if (key && prev?.kind === "needs_you") setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
   } else if (ev.event === "watchdog_rollback" && key && prev?.kind === "running") {
     setTicket(m, key, { kind: "idle", attempts: prev.attempts, lastFailedAt: tsMs, lastReason: sOpt(d.reason) ?? "watchdog_rollback" })

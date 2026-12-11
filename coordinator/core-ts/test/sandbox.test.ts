@@ -944,4 +944,15 @@ describe("parseBuilderReply, runHostBlindGate, and untrusted uid=502 bundle fuzz
     expect(delCi.event.data).toMatchObject({ outcome: "failed", reason: "delivery_rejected" })
     expect((await execCmd(["git", "-C", origin, "rev-parse", "--verify", "refs/heads/coord/ci-rejected"])).code).not.toBe(0)
   }, 15_000)
+
+  test("parseBuilderReply preserves backticked identifiers inside BLOCKED_ENV reason", () => {
+    expect(parseBuilderReply("BLOCKED_ENV: missing `effect` in `/tmp/wt`")).toEqual({
+      kind: "blocked",
+      reason: "missing `effect` in `/tmp/wt`",
+    })
+    expect(parseBuilderReply("See `BLOCKED_ENV: example` for syntax")).toEqual({
+      kind: "done",
+      text: "See `BLOCKED_ENV: example` for syntax",
+    })
+  })
 })
