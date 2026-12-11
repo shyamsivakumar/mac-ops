@@ -296,6 +296,26 @@ describe("CLI smoke tests via runCli", () => {
     expect(acpJournal.stderr).not.toContain("--journal")
   })
 
+  test("subcommand help includes usage and documents score --gh", async () => {
+    const { runCli } = await import("../src/cli")
+    const commands = [
+      "tick", "score", "status", "check", "improve", "watchdog", "replay",
+      "probe", "init", "install", "acp-serve", "version", "ui-evidence",
+    ]
+    for (const flag of ["--help", "-h"]) {
+      for (const command of commands) {
+        const help = await Effect.runPromise(runCli([command, flag]))
+        expect(help.code).toBe(0)
+        expect(help.stdout).toContain(`coord ${command} `)
+      }
+      const unknown = await Effect.runPromise(runCli(["nonexistent", flag]))
+      expect(unknown.code).toBe(1)
+      expect(unknown.stderr).toContain("unknown command")
+    }
+    const help = await Effect.runPromise(runCli(["--help"]))
+    expect(help.stdout).toMatch(/^  coord score .*\[--gh\]/m)
+  })
+
   test("v1 merged + gate_verdict calibration and backfill-safe zero_touch rate <= 1", () => {
     const now = Date.UTC(2026, 11, 10, 12, 0, 0)
     const v1Events: CoordEvent[] = [
