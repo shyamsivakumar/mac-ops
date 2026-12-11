@@ -84,7 +84,7 @@ const helpText = () => [
   "  coord tick [--dry-run] [--json] [--journal <p>] [--state-dir <p>] [--repo <owner/repo>] [--now <ms>]",
   "  coord acp-serve [--state-dir <p>] [--log-dir <p>] [--journal-dir <p>] [--journal <p>] [--config <p>] [--poll-interval <ms>]",
   "  coord check [--full] [--dry-run] [--proof <p>] [--repo <p>] [--json]",
-  "  coord score [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--json]",
+  "  coord score [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--gh] [--json]",
   "  coord improve [--daily] [--dry-run] [--since 14d] [--day YYYY-MM-DD] [--journal <p>] [--now <ms>] [--repo <owner/repo>] [--json]",
   "  coord watchdog [--home <p>] [--journal <p>] [--now <ms>] [--max-stale-ms <ms>] [--dry-run] [--json]",
   "  coord replay [--days 7] [--journal <p>] [--now <ms>] [--json]",
@@ -101,6 +101,9 @@ export const runCli = (argv: ReadonlyArray<string>): Effect.Effect<CliOutput> =>
     const [cmd, ...rest] = argv
     if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return { code: 0, stdout: helpText() }
     if (cmd === "ticket") return yield* Effect.promise(() => runTicketCli(rest))
+    if ((rest[0] === "--help" || rest[0] === "-h") && (Object.hasOwn(CMD_FLAGS, cmd) || cmd === "ui-evidence")) {
+      return { code: 0, stdout: helpText() }
+    }
     if (cmd === "ui-evidence") {
       const [sub, ...sr] = rest, uiSpec = sub ? UI_EVIDENCE_FLAGS[sub] : undefined
       if (!uiSpec) return { code: 1, stderr: "coord ui-evidence: expected <record|verify>" }
