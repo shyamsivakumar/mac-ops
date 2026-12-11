@@ -1462,4 +1462,21 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     expect(recovered.admitted).toEqual(["o/r#1"])
     expect(existsSync(lockDir)).toBe(false)
   })
+
+  test("orphaned run_ended preserves needs_you and decision_answered resets non-merged tickets", () => {
+    const t0 = 1_700_000_000_000
+    const s1 = foldState([
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "decision_opened", actor: "acp-supervisor", repo: "o/r", ticket: 12, kind: "needs_you", data: { id: "o/r#12", reason: "blocked_env" } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 1000, event: "run_ended", actor: "acp-supervisor", repo: "o/r", ticket: 12, head: HEAD_A, runner: "codex", attempt: "f1", kind: "fix", data: { outcome: "finished", checkout: "/tmp/co" } },
+    ], t0 + 2000)
+    expect(s1.tickets.get("o/r#12")?.kind).toBe("needs_you")
+    expect(s1.completedBuilders.size).toBe(0)
+
+    const s2 = foldFrom(s1, [
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 3000, event: "decision_answered", actor: "human", repo: "o/r", ticket: 12, data: { id: "o/r#12" } },
+    ], t0 + 3000)
+    expect(s2.tickets.get("o/r#12")).toEqual({ kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
+    const acts = decideTick(s2, { nowMs: t0 + 3000, headroomOk: true, issues: [{ repo: "o/r", number: 12, title: "T", body: "B", labels: ["stage:todo"] }] })
+    expect(acts.map((a) => `${a.kind}:${a.target}`)).toEqual(["admit_build:o/r#12"])
+  })
 })

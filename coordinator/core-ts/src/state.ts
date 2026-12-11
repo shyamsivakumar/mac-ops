@@ -137,9 +137,9 @@ function applyEvent(m: MutableState, ev: CoordEvent, hist: Set<string>): void {
     const vendor = inferVendor(vModel, vRunner), failTxt = [outcome, sOpt(d.reason), sOpt(d.error), sOpt(d.message)].filter(Boolean).join(" ")
     if (ok) bumpVendor(m, vendor, true, tsMs); else if (AUTH_INFRA_RE.test(failTxt)) bumpVendor(m, vendor, false, tsMs)
     if (ev.kind === "gate") { if (headKey) m.inFlightGates.delete(headKey); if (!ok && key && prev?.kind !== "merged") setTicket(m, key, failTicket(prev, ev, d, outcome, tsMs)); return }
-    if (ok && headKey) m.completedBuilders.set(headKey, ev)
-    if (!key || prev?.kind === "merged") return
-    if (ok && ev.head) setTicket(m, key, { kind: "awaiting_gate", head: ev.head, pr: ev.pr ?? (prev && "pr" in prev ? prev.pr : null), runner: sOpt(ev.runner) ?? sOpt(d.runner) ?? (prev?.kind === "running" ? prev.runner : "claude"), model: vModel, branch: sOpt(d.branch) ?? (ev.ticket != null ? `coord/t-${ev.ticket}` : "main"), base: sOpt(d.base) ?? "main", checkout: sOpt(d.checkout) ?? "", attempts: prevAttempts, thread: sOpt(ev.thread) ?? null })
+    if (ok && headKey && prev?.kind !== "needs_you" && (!key || !m.decisions.has(key))) m.completedBuilders.set(headKey, ev)
+    if (!key || prev?.kind === "merged" || prev?.kind === "needs_you") return
+    if (ok && ev.head && !m.decisions.has(key)) setTicket(m, key, { kind: "awaiting_gate", head: ev.head, pr: ev.pr ?? (prev && "pr" in prev ? prev.pr : null), runner: sOpt(ev.runner) ?? sOpt(d.runner) ?? (prev?.kind === "running" ? prev.runner : "claude"), model: vModel, branch: sOpt(d.branch) ?? (ev.ticket != null ? `coord/t-${ev.ticket}` : "main"), base: sOpt(d.base) ?? "main", checkout: sOpt(d.checkout) ?? "", attempts: prevAttempts, thread: sOpt(ev.thread) ?? null })
     else if (ok && prev?.kind === "running") setTicket(m, key, { kind: "idle", attempts: prevAttempts, lastFailedAt: null })
     else if (!ok) setTicket(m, key, failTicket(prev, ev, d, outcome, tsMs))
   } else if (ev.event === "gate_verdict") {
@@ -169,7 +169,7 @@ function applyEvent(m: MutableState, ev: CoordEvent, hist: Set<string>): void {
   } else if (ev.event === "decision_answered") {
     m.decisions.delete(sOpt(d.id) ?? sOpt(d.decisionId) ?? repoKey); m.fixRounds.delete(repoKey)
     if (key) { m.fixRounds.delete(key); if (ev.repo && ev.ticket != null) { clearMatching(m.completedBuilders, { ...ev, head: null, pr: null }); clearMatching(m.unhandledVerdicts, { ...ev, head: null, pr: null }) } }
-    if (key && prev?.kind === "needs_you") setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
+    if (key && prev && prev.kind !== "merged") setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "decision_answered" })
   } else if (ev.event === "watchdog_rollback" && key && prev?.kind === "running") {
     setTicket(m, key, { kind: "idle", attempts: prev.attempts, lastFailedAt: tsMs, lastReason: sOpt(d.reason) ?? "watchdog_rollback" })
   } else if (ev.event === "selfheal_ticket_opened" && key && !prev) setTicket(m, key, { kind: "idle", attempts: 0, lastFailedAt: null, lastReason: "selfheal_ticket_opened" })
