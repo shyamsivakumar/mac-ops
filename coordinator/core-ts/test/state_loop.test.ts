@@ -161,11 +161,13 @@ describe("pure builder prompt and skills", () => {
 describe("runTick hermetic pipeline", () => {
   test("dry-run admits up to maxConcurrent without side effects", async () => {
     const jDir = makeTmp("coord-tick-dry-")
+    const sDir = makeTmp("coord-tick-dry-s-")
     const repoRoot = makeTmp("coord-tick-repo-")
     let launched = 0
     const res = await runTick({
       dryRun: true,
       journalDir: jDir,
+      stateDir: sDir,
       repoRoot,
       nowMs: 1_700_000_000_000,
       maxConcurrent: 1,
@@ -185,6 +187,7 @@ describe("runTick hermetic pipeline", () => {
 
   test("mocked 3-stage pipeline merges on cross-vendor PASS and releases lease", async () => {
     const jDir = makeTmp("coord-tick-pass-")
+    const sDir = makeTmp("coord-tick-pass-s-")
     const repoRoot = makeTmp("coord-tick-repo-")
     const ghCalls: string[][] = []
     let merged = 0
@@ -193,7 +196,7 @@ describe("runTick hermetic pipeline", () => {
       runner: "claude", model: "claude-opus", thread: "t-build", acceptanceCriteria: "Must pass tests",
     }
     const res = await runTick({
-      journalDir: jDir, repoRoot, nowMs: 1_700_000_010_000, maxLoad: 10_000,
+      journalDir: jDir, stateDir: sDir, repoRoot, nowMs: 1_700_000_010_000, maxLoad: 10_000,
       issues: [{ repo: "o/r", number: 11, title: "New", body: "Do it", labels: ["stage:todo"] }],
       completedRuns: [run],
       gh: async (args) => { ghCalls.push([...args]); return { code: 0, stdout: "", stderr: "" } },
@@ -225,6 +228,7 @@ describe("runTick hermetic pipeline", () => {
 
   test("gate FAIL triggers max 1 fix round then opens decision_opened on second fail", async () => {
     const jDir = makeTmp("coord-tick-fail-")
+    const sDir = makeTmp("coord-tick-fail-s-")
     const repoRoot = makeTmp("coord-tick-repo-")
     const decisionsPath = path.join(makeTmp("coord-dec-"), "decisions.json")
     const launchKinds: string[] = []
@@ -233,7 +237,7 @@ describe("runTick hermetic pipeline", () => {
       runner: "codex", model: "gpt-6.2-sol", thread: "t-b", acceptanceCriteria: "Work",
     }
     const baseOpts = {
-      journalDir: jDir, repoRoot, maxLoad: 10_000, decisionsPath, issues: [], completedRuns: [run],
+      journalDir: jDir, stateDir: sDir, repoRoot, maxLoad: 10_000, decisionsPath, issues: [], completedRuns: [run],
       gh: async () => ({ code: 0, stdout: "", stderr: "" }),
       launchRunner: async (r: { kind: "build" | "fix" }) => { launchKinds.push(r.kind); return { ok: true } },
       extractDiff: async () => ({ diff: "+bad\n" }),
@@ -377,13 +381,13 @@ describe("live multi-repo discovery, v1 rows, and async 2-tick flow", () => {
   })
 
   test("loadTicketRepos and Stage 2 skip maxBuilders:0 and always pass -R <repo>", async () => {
-    const repoRoot = makeTmp("coord-multi-"), jDir = makeTmp("coord-multi-j-"), ghCalls: string[][] = []
+    const repoRoot = makeTmp("coord-multi-"), jDir = makeTmp("coord-multi-j-"), sDir = makeTmp("coord-multi-s-"), ghCalls: string[][] = []
     mkdirSync(path.join(repoRoot, "coordinator", "config"), { recursive: true })
     writeFileSync(path.join(repoRoot, "coordinator", "config", "tickets.json"), JSON.stringify({ maxLiveThreads: 3, repos: { "o/web": { checkout: "~/Code/web" }, "o/ios": { maxBuilders: 0 }, "o/api": {} } }))
     expect(loadTicketRepos(repoRoot).repos.map((r) => r.repo)).toEqual(["o/web", "o/api"])
     expect(loadTicketRepos(repoRoot, "o/ios").repos[0]?.maxBuilders).toBe(0)
     const res = await runTick({
-      dryRun: true, journalDir: jDir, repoRoot, maxLoad: 10_000,
+      dryRun: true, journalDir: jDir, stateDir: sDir, repoRoot, maxLoad: 10_000,
       gh: async (a) => { ghCalls.push([...a]); return { code: 0, stdout: JSON.stringify(a.includes("o/web") ? [{ number: 1, title: "A", body: "B", labels: ["stage:todo"] }, { number: 2, title: "S", body: "B", labels: ["stage:started"] }] : []), stderr: "" } },
     })
     expect(ghCalls.every((a) => a[0] === "issue" && a[1] === "list" && a.includes("-R"))).toBe(true)
