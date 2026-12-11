@@ -332,7 +332,9 @@ async function resolveGateDecision(p: {
       if (diffText === undefined && p.opts.extractDiff) diffText = (await p.opts.extractDiff({ repo: p.repo, ticket: p.ticket, pr: p.pr, head: p.head, base: p.base, worktree: p.checkout, runner: p.builderRunner })).diff
       else if (diffText === undefined && p.checkout) { const d = await execCmd(["git", "-C", p.checkout, "diff", `${p.base}..${p.head}`]); if (d.code === 0) diffText = d.stdout }
       const kernelHit = diffText ? touchesKernelPath(diffText) : null; if (kernelHit) { await openNeed("kernel_path_touch", { path: kernelHit }); return }
-      const replay = replayJournalWindow(p.journalEvents, { nowMs: p.nowMs, maxConcurrent: p.opts.maxConcurrent }); if (!replay.ok) { await openNeed("replay_decision_diff", { diffCount: replay.diffCount }); return }
+      let installedAtMs = 0
+      try { const rec: unknown = JSON.parse(readFileSync(path.join(p.stateDir, RECEIPT_FILENAME), "utf8")); if (isRecord(rec) && typeof rec.installed_at === "number" && Number.isFinite(rec.installed_at)) installedAtMs = toMs(rec.installed_at) } catch {}
+      const replay = replayJournalWindow(p.journalEvents, { nowMs: p.nowMs, ...(installedAtMs > 0 ? { sinceMs: Math.max(p.nowMs - 7 * 86_400_000, installedAtMs) } : {}), maxConcurrent: p.opts.maxConcurrent }); if (!replay.ok) { await openNeed("replay_decision_diff", { diffCount: replay.diffCount }); return }
     }
     if (!dryRun) {
       let mRes: { readonly ok: boolean; readonly detail?: string }
@@ -574,8 +576,8 @@ export async function runWatchdog(opts: WatchdogOptions = {}): Promise<WatchdogR
 }
 
 /** Replay recorded `tick_observed` events over the last `days` (default 7) through `decideTick` + `foldFrom` and diff decisions. */
-export function replayJournalWindow(events: ReadonlyArray<CoordEvent>, opts?: { readonly days?: number; readonly nowMs?: number; readonly maxConcurrent?: number; readonly maxAttempts?: number; readonly runners?: ReadonlyArray<string> }) {
-  const days = opts?.days ?? 7, nowMs = opts?.nowMs ?? Date.now(), sinceMs = nowMs - days * 86_400_000
+export function replayJournalWindow(events: ReadonlyArray<CoordEvent>, opts?: { readonly days?: number; readonly nowMs?: number; readonly sinceMs?: number; readonly maxConcurrent?: number; readonly maxAttempts?: number; readonly runners?: ReadonlyArray<string> }) {
+  const days = opts?.days ?? 7, nowMs = opts?.nowMs ?? Date.now(), sinceMs = opts?.sinceMs ?? (nowMs - days * 86_400_000)
   const ordered = events.map((ev, i) => ({ ev, tsMs: toMs(ev.ts), i })).sort((a, b) => a.tsMs - b.tsMs || a.i - b.i)
   let state = foldState(ordered.filter((x) => x.tsMs < sinceMs).map((x) => x.ev), sinceMs)
   const inWin = ordered.filter((x) => x.tsMs >= sinceMs && x.tsMs <= nowMs), expectedTicks: Array<{ ts: number; actions: ReadonlyArray<TickActionSnapshot> }> = [], actualTicks: Array<{ ts: number; actions: ReadonlyArray<TickActionSnapshot> }> = []

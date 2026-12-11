@@ -1517,4 +1517,45 @@ describe("property, monoid, truncation, fuzz, and invariant tests", () => {
     expect(seenPrompt).toContain(`UI_VISUAL: PASS|FAIL ${HEAD_A}`)
     expect(res.completed).toEqual(["o/web#44"])
   })
+
+  test("self-repo merge replay guard baselines at installed_at while coord replay stays full 7d", async () => {
+    const repoRoot = makeTmp("sr-r-"), jDir = makeTmp("sr-j-"), sDir = makeTmp("sr-s-"), decPath = path.join(makeTmp("sr-d-"), "decisions.json")
+    const t0 = 1_700_000_000_000
+    await appendEvents(jDir, [
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0, event: "tick_observed", actor: "tick", data: { headroomOk: true, maxConcurrent: 2, issues: [], actions: [{ kind: "admit_build", target: "acme/harness#99", detail: "codex" }] } },
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 20_000, event: "tick_observed", actor: "tick", data: { headroomOk: true, maxConcurrent: 2, issues: [], actions: [] } },
+    ])
+    writeFileSync(path.join(sDir, "coordinator-installation.json"), JSON.stringify({ installed_at: Math.floor((t0 + 10_000) / 1000) }))
+    const jr = await readJournal(jDir)
+    const fullReplay = replayJournalWindow(jr.events, { days: 7, nowMs: t0 + 30_000 })
+    expect(fullReplay.ok).toBe(false)
+    expect(fullReplay.diffCount).toBe(1)
+
+    let merged = 0
+    const runPass: CompletedRun = { repo: "acme/harness", ticket: 1, pr: 1, head: HEAD_A, worktree: "/tmp/wt-1", runner: "codex", model: "gpt-6.2-sol", thread: "t-b", acceptanceCriteria: "AC" }
+    const resOk = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, selfRepo: "acme/harness", decisionsPath: decPath, nowMs: t0 + 30_000, maxLoad: 10_000, issues: [], completedRuns: [runPass],
+      extractDiff: async () => ({ diff: "+export const help = true\n" }),
+      runHostCheck: async () => ({ command: "coord check", exitCode: 0, output: "PASS" }),
+      runGateReviewer: async () => ({ reviewerModel: "claude-opus", thread: "t-g", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_A}\nVERDICT: PASS` }),
+      applyBundleAndMerge: async () => { merged += 1; return { ok: true } },
+    })
+    expect(merged).toBe(1)
+    expect(resOk.completed).toEqual(["acme/harness#1"])
+    expect(resOk.decisionsOpened).toEqual([])
+
+    await appendEvents(jDir, [
+      { v: JOURNAL_SCHEMA_VERSION, ts: t0 + 35_000, event: "tick_observed", actor: "tick", data: { headroomOk: true, maxConcurrent: 2, issues: [], actions: [{ kind: "admit_build", target: "acme/harness#100", detail: "codex" }] } },
+    ])
+    const runFail: CompletedRun = { repo: "acme/harness", ticket: 2, pr: 2, head: HEAD_B, worktree: "/tmp/wt-2", runner: "codex", model: "gpt-6.2-sol", thread: "t-b2", acceptanceCriteria: "AC" }
+    const resDiff = await runTick({
+      journalDir: jDir, stateDir: sDir, repoRoot, selfRepo: "acme/harness", decisionsPath: decPath, nowMs: t0 + 40_000, maxLoad: 10_000, issues: [], completedRuns: [runFail],
+      extractDiff: async () => ({ diff: "+export const help2 = true\n" }),
+      runHostCheck: async () => ({ command: "coord check", exitCode: 0, output: "PASS" }),
+      runGateReviewer: async () => ({ reviewerModel: "claude-opus", thread: "t-g2", reply: `\`\`\`json\n{"verdict":"PASS","findings":[]}\n\`\`\`\nCHECK: PASS ${HEAD_B}\nVERDICT: PASS` }),
+      applyBundleAndMerge: async () => { merged += 1; return { ok: true } },
+    })
+    expect(merged).toBe(1)
+    expect(resDiff.decisionsOpened).toEqual(["acme/harness#2"])
+  })
 })
